@@ -14,8 +14,8 @@ from googleapiclient.http import MediaFileUpload
 # ═══════════════════════════════════════════════════════════════
 #  CONFIGURAZIONE
 # ═══════════════════════════════════════════════════════════════
-EMAIL = 'erciciola@yahoo.it'
-PASSWORD = 'franchino'
+EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
+PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
 OUTPUT_FILE = 'partite.cc_italy.m3u'
 
@@ -40,8 +40,6 @@ UA = (
 
 HOST = 'www.partite.cc'
 BASE = f'https://{HOST}'
-
-URL_ITALY_PATTERN = re.compile(r'(?:^|[-_/])(ita|italia)(?:[-_/?#]|$)', re.IGNORECASE)
 # ═══════════════════════════════════════════════════════════════
 
 
@@ -193,7 +191,7 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
             };
 
             const hasItalianMarker = (str) => {
-                return /(?:^|[-_\\s/])(ita|italia)(?:[-_\\s/?#]|$)/i.test(str || '');
+                return /(?:^|[-_\\s/])(ita|italia|sky\\s*go|dazn|rai|mediaset)(?:[-_\\s/?#]|$)/i.test(str || '');
             };
 
             document.querySelectorAll('a[href]').forEach(a => {
@@ -209,8 +207,8 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
                     a.textContent || ''
                 ].join(' ');
 
-                const isTvPath = /\\/(tv-calcio-live|channels?)\\//i.test(href);
-                if (isTvPath && hasItalianMarker(href)) {
+                const isTvPath = /\\/(tv-calcio-live|channels?|canali)\\b/i.test(href);
+                if (isTvPath && hasItalianMarker(href + ' ' + metaText)) {
                     if (tvChannels.length < maxChannels) {
                         seen.add(href);
                         tvChannels.push({ url: href, name: cleanName(a, href), group: 'Partitecc TV' });
@@ -245,6 +243,16 @@ async def get_channels(context):
         await page.close()
 
 
+def is_valid_stream_url(u):
+    if not u or '.m3u8' not in u:
+        return False
+    if 'token=' in u:
+        m = re.search(r'token=([^&]*)', u)
+        if not m or not m.group(1) or not m.group(1).strip():
+            return False
+    return True
+
+
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
     url = ch['url']
@@ -254,12 +262,6 @@ async def extract_one(context, ch, results, lock, progress):
 
     captured = []
     response_ok = []
-
-    def is_valid_stream_url(u):
-        if '.m3u8' not in u or 'token=' not in u:
-            return False
-        m = re.search(r'token=([^&]*)', u)
-        return bool(m and m.group(1) and m.group(1).strip())
 
     def on_request(req):
         try:
