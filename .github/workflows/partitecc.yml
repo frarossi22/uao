@@ -40,12 +40,11 @@ jobs:
       - name: Create token.json from secrets
         working-directory: partite.cc
         run: |
-          echo '${{ secrets.TOKEN_JSON }}' > token.json
+          printf '%s\n' '${{ secrets.TOKEN_JSON }}' > token.json
 
       - name: Run scraper in loop (4 ore)
         working-directory: partite.cc
         run: |
-          # 4 ore = 14400 secondi
           END_TIME=$(($(date +%s) + 14400))
           i=0
           while [ $(date +%s) -lt $END_TIME ]; do
