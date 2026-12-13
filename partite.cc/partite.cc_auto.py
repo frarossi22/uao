@@ -22,10 +22,10 @@ DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
 LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
-MAX_LIVE_MATCHES = None      # None = prende tutti i match/canali trovati
+MAX_LIVE_MATCHES = None      # None = prende tutti i LIVE trovati (esclusa Serie B)
 
-PARALLEL = 2
-WAIT_SEC = 22
+PARALLEL = 1
+WAIT_SEC = 20
 HARD_TIMEOUT = 35
 DELAY_SEC = 0.25
 PAGE_TIMEOUT = 25000
@@ -172,7 +172,7 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE EVENTI LIVE + SERIE B (UNA VOLTA CIASCUNO)
+#  ESTRAZIONE EVENTI LIVE (SOLO LIVE, ESCLUSA SERIE B)
 # ═══════════════════════════════════════════════════════════════
 async def get_live_channels(context):
     page = await context.new_page()
@@ -198,6 +198,7 @@ async def get_live_channels(context):
 
                 const addItem = (href, name, group, league, sport) => {
                     if (!href) return;
+                    if (/serie\\s*b/i.test(league) || /serie\\s*b/i.test(name)) return;
                     if (maxMatches !== null && out.length >= maxMatches) return;
                     let abs = href;
                     try { abs = new URL(href, baseUrl).href; } catch (e) {}
@@ -220,12 +221,11 @@ async def get_live_channels(context):
 
                 document.querySelectorAll('section.gl-cmp').forEach(sec => {
                     const league = sec.getAttribute('data-gl-league') || '';
-                    const isSerieB = /serie\\s*b/i.test(league);
+                    if (/serie\\s*b/i.test(league)) return;
                     const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
                     const grp    = league ? `Partitecc LIVE - ${league}` : 'Partitecc LIVE';
 
-                    const selector = isSerieB ? 'a.gl-ev[href]' : 'a.gl-ev.gl-live[href]';
-                    sec.querySelectorAll(selector).forEach(a => {
+                    sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
                         const teams = a.querySelectorAll('.gl-nm');
                         let name = '';
                         if (teams.length >= 2) {
@@ -237,18 +237,6 @@ async def get_live_channels(context):
                     });
                 });
 
-                document.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
-                    if (maxMatches !== null && out.length >= maxMatches) return;
-                    const teams = a.querySelectorAll('.gl-nm');
-                    let name = '';
-                    if (teams.length >= 2) {
-                        name = teams[0].textContent.trim() + ' - ' + teams[1].textContent.trim();
-                    } else {
-                        name = (a.textContent || '').replace(/\\bLIVE\\b/gi, '').trim();
-                    }
-                    addItem(a.href, name, 'Partitecc LIVE', '', 'Football');
-                });
-
                 return out;
             }''',
             {
@@ -257,7 +245,7 @@ async def get_live_channels(context):
             },
         )
 
-        print(f"  [DEBUG football] match/canali unici trovati: {len(items)}", flush=True)
+        print(f"  [DEBUG football] match LIVE unici trovati: {len(items)}", flush=True)
         for it in items:
             print(f"      - [{it['league']}] {it['name']}", flush=True)
         return items
@@ -284,7 +272,7 @@ def is_valid_stream_url(u):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE STREAM
+#  ESTRAZIONE STREAM DEDICATA PER SINGOLO MATCH
 # ═══════════════════════════════════════════════════════════════
 async def trigger_player_in_page(page):
     targets = [page] + [fr for fr in page.frames if fr != page.main_frame]
@@ -425,11 +413,11 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_live_channels(context)
-        print(f"Match/canali unici selezionati: {len(items)}", flush=True)
+        print(f"Match LIVE unici selezionati: {len(items)}", flush=True)
         progress['total'] = len(items)
 
         if not items:
-            print("Nessun match/canale trovato.", flush=True)
+            print("Nessun match LIVE trovato.", flush=True)
             await browser.close()
             return []
 
@@ -520,7 +508,7 @@ async def main():
     results = await run_scraper(resolved_ips)
 
     if not results:
-        print("Nessuno stream trovato. Stop.", flush=True)
+        print("Nessuno stream LIVE trovato. Stop.", flush=True)
         return
 
     save_m3u(results, OUTPUT_FILE)
