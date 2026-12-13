@@ -22,6 +22,9 @@ OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
+MAX_CHANNELS = 12
+MAX_MATCHES = 19
+
 PARALLEL = 6
 WAIT_SEC = 10
 HARD_TIMEOUT = 18
@@ -38,7 +41,7 @@ UA = (
 HOST = 'www.partite.cc'
 BASE = f'https://{HOST}'
 
-ITALY_PATTERN = re.compile(r'(?:^|[-_/])(ita|italia)(?:[-_/?#]|$)', re.IGNORECASE)
+URL_ITALY_PATTERN = re.compile(r'(?:^|[-_/])(ita|italia)(?:[-_/?#]|$)', re.IGNORECASE)
 # ═══════════════════════════════════════════════════════════════
 
 
@@ -104,9 +107,6 @@ def resolve_ipv4(host):
     return ips
 
 
-RESOLVED_IPS = resolve_ipv4(HOST)
-
-
 # ═══════════════════════════════════════════════════════════════
 #  FIX REGIONE
 # ═══════════════════════════════════════════════════════════════
@@ -164,7 +164,7 @@ async def do_login(context):
         await page.close()
 
 
-async def _collect_from_page(page, label):
+async def _collect_items_from_page(page, label, max_channels, max_matches):
     try:
         await page.wait_for_load_state('networkidle', timeout=6000)
     except Exception:
@@ -172,68 +172,75 @@ async def _collect_from_page(page, label):
     await page.wait_for_timeout(2000)
 
     total_links = await page.locator('a[href]').count()
-    total_iframes = await page.locator('iframe').count()
-    print(f"  [DEBUG {label}] url={page.url} | a={total_links} | iframes={total_iframes}")
+    print(f"  [DEBUG {label}] url={page.url} | a={total_links}", flush=True)
 
-    return await page.evaluate('''() => {
-        const out = [];
-        const seen = new Set();
+    return await page.evaluate(
+        '''({ maxChannels, maxMatches }) => {
+            const seen = new Set();
+            const tvChannels = [];
+            const matchItems = [];
 
-        const cleanName = (el, href) => {
-            const raw = (
-                el.getAttribute('title') ||
-                el.getAttribute('aria-label') ||
-                el.textContent ||
-                ''
-            ).replace(/\\s+/g, ' ').trim();
-            if (raw && raw.length < 120) return raw;
-            const slug = href.split('/').filter(Boolean).pop() || href;
-            return slug.replace(/-/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
-        };
+            const cleanName = (el, href) => {
+                const raw = (
+                    el.getAttribute('title') ||
+                    el.getAttribute('aria-label') ||
+                    el.textContent ||
+                    ''
+                ).replace(/\\s+/g, ' ').trim();
+                if (raw && raw.length < 140) return raw;
+                const slug = href.split('/').filter(Boolean).pop() || href;
+                return slug.replace(/-/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
+            };
 
-        const isItalianCandidate = (el, href) => {
-            if (!href || href.startsWith('javascript:') || href.startsWith('#')) return false;
-            const metaText = [
-                href,
-                el.getAttribute('title') || '',
-                el.getAttribute('aria-label') || '',
-                el.getAttribute('data-lang') || '',
-                el.getAttribute('data-country') || '',
-                el.textContent || ''
-            ].join(' ');
-            return /(?:^|[-_\\s/])(ita|italia)(?:[-_\\s/?#]|$)/i.test(metaText);
-        };
+            const hasItalianMarker = (str) => {
+                return /(?:^|[-_\\s/])(ita|italia)(?:[-_\\s/?#]|$)/i.test(str || '');
+            };
 
-        document.querySelectorAll('.chp-card').forEach(c => {
-            const a = c.querySelector('.chp-b') || c.querySelector('a[href]');
-            const n = c.querySelector('.chp-n') || a;
-            if (a && a.href && !seen.has(a.href) && isItalianCandidate(a, a.href)) {
-                seen.add(a.href);
-                out.push({ url: a.href, name: (n && n.textContent.trim()) || cleanName(a, a.href) });
-            }
-        });
+            document.querySelectorAll('a[href]').forEach(a => {
+                const href = a.href || '';
+                if (!href || href.startsWith('javascript:') || href.startsWith('#')) return;
+                if (seen.has(href)) return;
 
-        document.querySelectorAll('a[href]').forEach(a => {
-            const href = a.href || '';
-            if (!seen.has(href) && isItalianCandidate(a, href)) {
-                seen.add(href);
-                out.push({ url: href, name: cleanName(a, href) });
-            }
-        });
+                const metaText = [
+                    a.getAttribute('title') || '',
+                    a.getAttribute('aria-label') || '',
+                    a.getAttribute('data-lang') || '',
+                    a.getAttribute('data-country') || '',
+                    a.textContent || ''
+                ].join(' ');
 
-        return out;
-    }''')
+                const isTvPath = /\\/(tv-calcio-live|channels?)\\//i.test(href);
+                if (isTvPath && hasItalianMarker(href)) {
+                    if (tvChannels.length < maxChannels) {
+                        seen.add(href);
+                        tvChannels.push({ url: href, name: cleanName(a, href), group: 'Partitecc TV' });
+                    }
+                    return;
+                }
+
+                if (hasItalianMarker(href) || hasItalianMarker(metaText)) {
+                    if (matchItems.length < maxMatches) {
+                        seen.add(href);
+                        matchItems.push({ url: href, name: cleanName(a, href), group: 'Partitecc Italia' });
+                    }
+                }
+            });
+
+            return [...tvChannels, ...matchItems];
+        }''',
+        {'maxChannels': max_channels, 'maxMatches': max_matches},
+    )
 
 
 async def get_channels(context):
     page = await context.new_page()
     try:
         await page.goto(f'{BASE}/channels', wait_until='domcontentloaded', timeout=30000)
-        channels = await _collect_from_page(page, '/channels')
-        if not channels:
+        items = await _collect_items_from_page(page, '/channels', MAX_CHANNELS, MAX_MATCHES)
+        if not items:
             await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
-            channels = await _collect_from_page(page, 'home')
-        return channels
+            items = await _collect_items_from_page(page, 'home', MAX_CHANNELS, MAX_MATCHES)
+        return items
     finally:
         await page.close()
 
@@ -241,6 +248,7 @@ async def get_channels(context):
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
     url = ch['url']
+    group = ch.get('group', 'Partitecc')
 
     page = await context.new_page()
 
@@ -299,21 +307,21 @@ async def extract_one(context, ch, results, lock, progress):
         if chosen:
             fixed = fix_url_region(chosen)
             async with lock:
-                results.append((name, fixed))
+                results.append((name, fixed, group))
                 progress['ok'] += 1
                 n = progress['ok'] + progress['ko']
-            print(f"  OK  [{n:02d}/{progress['total']}] {name}")
+            print(f"  OK  [{n:02d}/{progress['total']}] {name}", flush=True)
         else:
             async with lock:
                 progress['ko'] += 1
                 n = progress['ok'] + progress['ko']
-            print(f"  XX  [{n:02d}/{progress['total']}] {name}")
+            print(f"  XX  [{n:02d}/{progress['total']}] {name}", flush=True)
 
     except Exception as e:
         async with lock:
             progress['ko'] += 1
             n = progress['ok'] + progress['ko']
-        print(f"  !!  [{n:02d}/{progress['total']}] {name} ({type(e).__name__})")
+        print(f"  !!  [{n:02d}/{progress['total']}] {name} ({type(e).__name__})", flush=True)
     finally:
         try:
             await page.close()
@@ -331,16 +339,16 @@ async def extract_with_timeout(context, ch, results, lock, progress):
         async with lock:
             progress['ko'] += 1
             n = progress['ok'] + progress['ko']
-        print(f"  T!  [{n:02d}/{progress['total']}] {ch['name']} (timeout)")
+        print(f"  T!  [{n:02d}/{progress['total']}] {ch['name']} (timeout)", flush=True)
 
 
-async def run_scraper():
+async def run_scraper(resolved_ips):
     results = []
     lock = asyncio.Lock()
     progress = {'ok': 0, 'ko': 0, 'total': 0}
 
     async with async_playwright() as p:
-        host_rules = ','.join(f'MAP {HOST} {ip}' for ip in RESOLVED_IPS)
+        host_rules = ','.join(f'MAP {HOST} {ip}' for ip in resolved_ips)
         launch_args = [
             '--disable-ipv6',
             '--disable-features=UseDnsHttpsSvcb',
@@ -355,15 +363,15 @@ async def run_scraper():
         )
 
         ok = await do_login(context)
-        print(f"{'Login OK' if ok else 'Login DUBBIO'}")
+        print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
-        channels = await get_channels(context)
-        print(f"Canali italiani trovati: {len(channels)}")
+        items = await get_channels(context)
+        print(f"Elementi italiani selezionati (max {MAX_CHANNELS}+{MAX_MATCHES}): {len(items)}", flush=True)
 
-        progress['total'] = len(channels)
+        progress['total'] = len(items)
 
-        if not channels:
-            print("Nessun canale da elaborare.")
+        if not items:
+            print("Nessun elemento da elaborare.", flush=True)
             await browser.close()
             return []
 
@@ -375,7 +383,7 @@ async def run_scraper():
                 if DELAY_SEC > 0:
                     await asyncio.sleep(DELAY_SEC)
 
-        await asyncio.gather(*[worker(ch) for ch in channels])
+        await asyncio.gather(*[worker(ch) for ch in items])
         await browser.close()
 
     return results
@@ -387,8 +395,8 @@ async def run_scraper():
 def save_m3u(results, path):
     with open(path, 'w', encoding='utf-8') as f:
         f.write('#EXTM3U\n')
-        for name, url in results:
-            f.write(f'#EXTINF:-1 group-title="Partitecc", {name}\n')
+        for name, url, group in results:
+            f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
             f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
             f.write(f'{url}\n')
 
@@ -424,7 +432,7 @@ def drive_file_hash(service, file_id):
         content = request.execute()
         return hashlib.sha256(content).hexdigest()
     except Exception as e:
-        print(f"  (impossibile leggere da Drive: {e})")
+        print(f"  (impossibile leggere da Drive: {e})", flush=True)
         return None
 
 
@@ -437,46 +445,49 @@ def upload_to_drive(service, file_id, local_path):
 #  MAIN (senza menu, solo ITALY)
 # ═══════════════════════════════════════════════════════════════
 async def main():
-    print("=" * 50)
-    print(f" Partite.cc scraper - ITALY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 50)
+    print("=" * 50, flush=True)
+    print(f" Partite.cc scraper - ITALY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print("=" * 50, flush=True)
 
-    if not RESOLVED_IPS:
-        print("Nessun IP IPv4 valido trovato.")
+    resolved_ips = resolve_ipv4(HOST)
+    print(f"IP risolti: {resolved_ips}", flush=True)
+
+    if not resolved_ips:
+        print("Nessun IP IPv4 valido trovato.", flush=True)
         return
 
     # ── 1. Scraper ──
-    results = await run_scraper()
+    results = await run_scraper(resolved_ips)
 
     if not results:
-        print("Nessun risultato. Stop.")
+        print("Nessun risultato. Stop.", flush=True)
         return
 
     # ── 2. Salva M3U locale ──
     save_m3u(results, OUTPUT_FILE)
     local_hash = file_hash(OUTPUT_FILE)
-    print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} canali)")
-    print(f"Hash locale:  {local_hash[:16]}...")
+    print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
+    print(f"Hash locale:  {local_hash[:16]}...", flush=True)
 
     # ── 3. Confronta con la versione su Drive ──
-    print("\nControllo se il file su Drive e' cambiato...")
+    print("\nControllo se il file su Drive e' cambiato...", flush=True)
     service = get_drive_service()
     remote_hash = drive_file_hash(service, DRIVE_FILE_ID)
 
     if remote_hash and remote_hash == local_hash:
-        print("Contenuto IDENTICO. Nessun upload necessario.")
+        print("Contenuto IDENTICO. Nessun upload necessario.", flush=True)
         return
 
-    print("Contenuto DIVERSO (o file assente). Carico su Drive...")
+    print("Contenuto DIVERSO (o file assente). Carico su Drive...", flush=True)
 
     # ── 4. Upload ──
     upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
-    print("Upload completato!")
+    print("Upload completato!", flush=True)
 
 
 if __name__ == '__main__':
     try:
         asyncio.run(main())
     except Exception:
-        print("\nERRORE FATALE:\n")
-        print(traceback.format_exc())
+        print("\nERRORE FATALE:\n", flush=True)
+        print(traceback.format_exc(), flush=True)
