@@ -23,12 +23,12 @@ OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-# Limite massimo di pagine/link da testare (None = tutti quelli validi trovati)
-MAX_ITEMS = 120
+# None = analizza tutti i link validi trovati sulla pagina; oppure imposta un numero (es. 250)
+MAX_ITEMS = None
 
 PARALLEL = 6
-WAIT_SEC = 10
-HARD_TIMEOUT = 18
+WAIT_SEC = 12
+HARD_TIMEOUT = 20
 DELAY_SEC = 0.2
 PAGE_TIMEOUT = 15000
 HEADLESS = True
@@ -296,6 +296,18 @@ def is_valid_stream_url(u):
     return True
 
 
+async def _try_click_play_in_scope(scope):
+    for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
+        try:
+            loc = scope.locator(sel).first
+            if await loc.count() > 0:
+                await loc.click(timeout=1000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def extract_one(context, ch, results, seen_streams, lock, progress):
     name = ch['name']
     url = ch['url']
@@ -328,14 +340,13 @@ async def extract_one(context, ch, results, seen_streams, lock, progress):
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
 
-        for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() > 0:
-                    await loc.click(timeout=1000)
+        clicked = await _try_click_play_in_scope(page)
+        if not clicked:
+            for frame in page.frames:
+                if frame == page.main_frame:
+                    continue
+                if await _try_click_play_in_scope(frame):
                     break
-            except Exception:
-                continue
 
         waited_ms = 0
         while waited_ms < WAIT_SEC * 1000:
@@ -356,21 +367,23 @@ async def extract_one(context, ch, results, seen_streams, lock, progress):
                     seen_streams.add(fixed)
                     results.append((name, fixed, group))
                     progress['ok'] += 1
+                    status_tag = 'OK '
                 else:
                     progress['dup'] += 1
+                    status_tag = 'DUP'
                 n = progress['ok'] + progress['ko'] + progress['dup']
-            print(f"  OK  [{n:02d}/{progress['total']}] ({group}) {name}", flush=True)
+            print(f"  {status_tag} [{n:03d}/{progress['total']}] ({group}) {name}", flush=True)
         else:
             async with lock:
                 progress['ko'] += 1
                 n = progress['ok'] + progress['ko'] + progress['dup']
-            print(f"  XX  [{n:02d}/{progress['total']}] {name}", flush=True)
+            print(f"  XX  [{n:03d}/{progress['total']}] {name}", flush=True)
 
     except Exception as e:
         async with lock:
             progress['ko'] += 1
             n = progress['ok'] + progress['ko'] + progress['dup']
-        print(f"  !!  [{n:02d}/{progress['total']}] {name} ({type(e).__name__})", flush=True)
+        print(f"  !!  [{n:03d}/{progress['total']}] {name} ({type(e).__name__})", flush=True)
     finally:
         try:
             await page.close()
@@ -388,7 +401,7 @@ async def extract_with_timeout(context, ch, results, seen_streams, lock, progres
         async with lock:
             progress['ko'] += 1
             n = progress['ok'] + progress['ko'] + progress['dup']
-        print(f"  T!  [{n:02d}/{progress['total']}] {ch['name']} (timeout)", flush=True)
+        print(f"  T!  [{n:03d}/{progress['total']}] {ch['name']} (timeout)", flush=True)
 
 
 async def run_scraper(resolved_ips):
@@ -436,6 +449,12 @@ async def run_scraper(resolved_ips):
         await asyncio.gather(*[worker(ch) for ch in items])
         await browser.close()
 
+    print(
+        f"\nRiepilogo -> unici salvati (OK): {progress['ok']} | "
+        f"duplicati scartati (DUP): {progress['dup']} | "
+        f"falliti/timeout (KO): {progress['ko']}",
+        flush=True,
+    )
     return results
 
 
@@ -509,7 +528,7 @@ async def main():
 
     save_m3u(results, OUTPUT_FILE)
     local_hash = file_hash(OUTPUT_FILE)
-    print(f"\nFile salvato (sovrascritto): {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
+    print(f"File salvato (sovrascritto): {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
     print(f"Hash locale:  {local_hash[:16]}...", flush=True)
 
     print("\nCarico il file su Drive (sovrascrittura forzata)...", flush=True)
@@ -524,3 +543,4 @@ if __name__ == '__main__':
     except Exception:
         print("\nERRORE FATALE:\n", flush=True)
         print(traceback.format_exc(), flush=True)
+```[cite: 2]
