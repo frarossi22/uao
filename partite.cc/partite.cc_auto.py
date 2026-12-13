@@ -17,16 +17,16 @@ from googleapiclient.http import MediaFileUpload
 EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
-OUTPUT_FILE = 'partite.cc_live_football.m3u'
+OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
 LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
-MAX_LIVE_MATCHES = 25
+MAX_LIVE_MATCHES = None      # None = prende tutte quelle del giorno
 
 PARALLEL = 6
-WAIT_SEC = 15
-HARD_TIMEOUT = 25
+WAIT_SEC = 18
+HARD_TIMEOUT = 30
 DELAY_SEC = 0.2
 PAGE_TIMEOUT = 25000
 HEADLESS = True
@@ -157,29 +157,61 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE MATCH E CANALI LIVE DA LIVE_URL
+#  ESTRAZIONE TUTTI I MATCH E CANALI GIORNALIERI DA LIVE_URL
 # ═══════════════════════════════════════════════════════════════
 async def get_live_channels(context):
     page = await context.new_page()
+    now = datetime.now()
+    today_ddmm = now.strftime('%d.%m')
+    today_slash = now.strftime('%d/%m')
+    today_iso = now.strftime('%Y-%m-%d')
+
     try:
         await page.goto(LIVE_URL, wait_until='domcontentloaded', timeout=30000)
         try:
-            await page.wait_for_load_state('networkidle', timeout=6000)
+            await page.wait_for_load_state('networkidle', timeout=7000)
         except Exception:
             pass
-        await page.wait_for_timeout(2000)
+        await page.wait_for_timeout(2500)
 
         total_sec = await page.locator('section.gl-cmp').count()
         live_count = await page.locator('a.gl-ev.gl-live').count()
-        print(f"  [DEBUG football] sezioni={total_sec} | LIVE={live_count}", flush=True)
+        all_ev_count = await page.locator('a.gl-ev[href]').count()
+        print(
+            f"  [DEBUG football] sezioni={total_sec} | LIVE={live_count} | tutti_gl_ev={all_ev_count}",
+            flush=True,
+        )
 
         items = await page.evaluate(
-            '''({ maxMatches, baseUrl }) => {
+            '''({ maxMatches, baseUrl, todayDdMm, todaySlash, todayIso }) => {
                 const out = [];
                 const seen = new Set();
 
+                const isDaily = (text, el) => {
+                    const t = (text || '').replace(/\\s+/g, ' ').trim();
+                    const attrDate = (el && (el.getAttribute('data-date') || el.getAttribute('data-gl-date') || '')) || '';
+                    if (attrDate) {
+                        return attrDate.startsWith(todayIso);
+                    }
+
+                    const datesDot = [...t.matchAll(/\\b(\\d{2}\\.\\d{2})\\b/g)].map(m => m[1]);
+                    const datesSlash = [...t.matchAll(/\\b(\\d{2}\\/\\d{2})\\b/g)].map(m => m[1]);
+                    const datesIso = [...t.matchAll(/\\b(\\d{4}-\\d{2}-\\d{2})\\b/g)].map(m => m[1]);
+
+                    if (datesDot.length && !datesDot.includes(todayDdMm)) return false;
+                    if (datesSlash.length && !datesSlash.includes(todaySlash)) return false;
+                    if (datesIso.length && !datesIso.includes(todayIso)) return false;
+
+                    if (/\\b(LUN|MAR|MER|GIO|VEN|SAB|DOM|MON|TUE|WED|THU|FRI|SAT|SUN)\\b/i.test(t) && !/\\bLIVE\\b/i.test(t)) {
+                        const hasToday = t.includes(todayDdMm) || t.includes(todaySlash) || t.includes(todayIso);
+                        if (!hasToday) return false;
+                    }
+                    return true;
+                };
+
                 const addItem = (href, name, group, league, sport) => {
-                    if (!href || out.length >= maxMatches) return;
+                    if (!href) return;
+                    if (maxMatches !== null && out.length >= maxMatches) return;
                     let abs = href;
                     try { abs = new URL(href, baseUrl).href; } catch (e) {}
                     if (seen.has(abs)) return;
@@ -200,26 +232,29 @@ async def get_live_channels(context):
                     const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
                     const grp    = league ? `Partitecc LIVE - ${league}` : 'Partitecc LIVE';
 
-                    sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
+                    sec.querySelectorAll('a.gl-ev[href]').forEach(a => {
+                        const fullText = a.textContent || '';
+                        if (!isDaily(fullText, a)) return;
+
                         const teams = a.querySelectorAll('.gl-nm');
                         let name = '';
                         if (teams.length >= 2) {
                             name = teams[0].textContent.trim() + ' - ' + teams[1].textContent.trim();
                         } else {
-                            name = (a.textContent || '').replace(/\\bLIVE\\b/gi, '').trim();
+                            name = fullText.replace(/\\bLIVE\\b/gi, '').trim();
                         }
                         addItem(a.href, name, grp, league, sport);
                     });
                 });
 
-                if (out.length < maxMatches) {
+                if (out.length < maxMatches || maxMatches === null) {
                     document.querySelectorAll('a[href]').forEach(a => {
-                        if (out.length >= maxMatches) return;
+                        if (maxMatches !== null && out.length >= maxMatches) return;
                         const txt = (a.textContent || '').replace(/\\s+/g, ' ').trim();
                         const href = a.getAttribute('href') || '';
                         const isLive = /\\bLIVE\\b/i.test(txt) || a.classList.contains('gl-live') || a.classList.contains('live');
                         const isEmbed = href.includes('/__p/embed/player');
-                        if (isLive || isEmbed) {
+                        if ((isLive || isEmbed) && isDaily(txt, a)) {
                             const clean = txt.replace(/\\bLIVE\\b/gi, '').trim() || href;
                             addItem(href, clean, 'Partitecc LIVE', '', 'Football');
                         }
@@ -228,10 +263,16 @@ async def get_live_channels(context):
 
                 return out;
             }''',
-            {'maxMatches': MAX_LIVE_MATCHES, 'baseUrl': BASE},
+            {
+                'maxMatches': MAX_LIVE_MATCHES,
+                'baseUrl': BASE,
+                'todayDdMm': today_ddmm,
+                'todaySlash': today_slash,
+                'todayIso': today_iso,
+            },
         )
 
-        print(f"  [DEBUG football] elementi LIVE trovati: {len(items)}", flush=True)
+        print(f"  [DEBUG football] elementi giornalieri trovati: {len(items)}", flush=True)
         for it in items:
             print(f"      - [{it['league']}] {it['name']}", flush=True)
         return items
@@ -304,7 +345,7 @@ async def extract_one(context, ch, results, lock, progress):
             if response_ok:
                 break
             if captured:
-                await page.wait_for_timeout(700)
+                await page.wait_for_timeout(800)
                 break
             await page.wait_for_timeout(250)
             waited_ms += 250
@@ -383,11 +424,11 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_live_channels(context)
-        print(f"Match LIVE selezionati: {len(items)}", flush=True)
+        print(f"Elementi giornalieri selezionati: {len(items)}", flush=True)
         progress['total'] = len(items)
 
         if not items:
-            print("Nessun match LIVE in questo momento.", flush=True)
+            print("Nessun elemento giornaliero trovato.", flush=True)
             await browser.close()
             return []
 
@@ -406,26 +447,16 @@ async def run_scraper(resolved_ips):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  SALVATAGGIO M3U (CON DEDUPLICAZIONE)
+#  SALVATAGGIO M3U (TUTTI GLI STREAM ESTRATTI)
 # ═══════════════════════════════════════════════════════════════
 def save_m3u(results, path):
-    seen = set()
-    unique = []
-    for name, url, group in results:
-        key = re.sub(r'token=[^&]*', 'token=X', url)
-        key = re.sub(r'exp=\d+', 'exp=X', key)
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append((name, url, group))
-
     with open(path, 'w', encoding='utf-8') as f:
         f.write('#EXTM3U\n')
-        for name, url, group in unique:
+        for name, url, group in results:
             f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
             f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
             f.write(f'{url}\n')
-    print(f"File salvato: {path} ({len(unique)} unici su {len(results)} totali)", flush=True)
+    print(f"File salvato: {path} ({len(results)} elementi)", flush=True)
 
 
 def file_hash(path):
@@ -453,16 +484,6 @@ def get_drive_service():
     return build('drive', 'v3', credentials=creds)
 
 
-def drive_file_hash(service, file_id):
-    try:
-        request = service.files().get_media(fileId=file_id)
-        content = request.execute()
-        return hashlib.sha256(content).hexdigest()
-    except Exception as e:
-        print(f"  (impossibile leggere da Drive: {e})", flush=True)
-        return None
-
-
 def upload_to_drive(service, file_id, local_path):
     media = MediaFileUpload(local_path, mimetype='audio/x-mpegurl', resumable=False)
     service.files().update(fileId=file_id, media_body=media).execute()
@@ -486,7 +507,7 @@ async def main():
     results = await run_scraper(resolved_ips)
 
     if not results:
-        print("Nessun match LIVE trovato. Stop.", flush=True)
+        print("Nessuno stream trovato. Stop.", flush=True)
         return
 
     save_m3u(results, OUTPUT_FILE)
@@ -494,15 +515,8 @@ async def main():
     print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
     print(f"Hash locale:  {local_hash[:16]}...", flush=True)
 
-    print("\nControllo se il file su Drive e' cambiato...", flush=True)
+    print("\nSovrascrivo il file su Drive...", flush=True)
     service = get_drive_service()
-    remote_hash = drive_file_hash(service, DRIVE_FILE_ID)
-
-    if remote_hash and remote_hash == local_hash:
-        print("Contenuto IDENTICO. Nessun upload necessario.", flush=True)
-        return
-
-    print("Contenuto DIVERSO (o file assente). Carico su Drive...", flush=True)
     upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
     print("Upload completato!", flush=True)
 
