@@ -6,7 +6,6 @@ import socket
 import subprocess
 import traceback
 from datetime import datetime
-from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -24,9 +23,8 @@ OUTPUT_FILE = 'partite.cc_all_countries.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-# Imposta un numero per limitare oppure None per prendere tutto ciò che trova
-MAX_CHANNELS = 100
-MAX_MATCHES = 150
+# Limite massimo di pagine/link da testare (None = tutti quelli validi trovati)
+MAX_ITEMS = 120
 
 PARALLEL = 6
 WAIT_SEC = 10
@@ -163,7 +161,7 @@ async def do_login(context):
         await page.close()
 
 
-async def _collect_items_from_page(page, label, max_channels, max_matches):
+async def _collect_items_from_page(page, label, max_items):
     try:
         await page.wait_for_load_state('networkidle', timeout=6000)
     except Exception:
@@ -174,28 +172,26 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
     print(f"  [DEBUG {label}] url={page.url} | a={total_links}", flush=True)
 
     return await page.evaluate(
-        '''({ maxChannels, maxMatches }) => {
+        '''({ maxItems, baseHost }) => {
             const seen = new Set();
-            const tvChannels = [];
-            const matchItems = [];
+            const items = [];
 
             const countryRules = [
-                { name: 'Italia', re: /(?:^|[\\s/_-])(ita|italia|sky\\s*go|sky\\s*sport|dazn\\s*ita|rai|mediaset|sportitalia)(?:$|[\\s/_-])/i },
-                { name: 'Spagna', re: /(?:^|[\\s/_-])(esp|spain|espana|españa|movistar|laliga)(?:$|[\\s/_-])/i },
-                { name: 'Regno Unito', re: /(?:^|[\\s/_-])(uk|gb|gbr|england|scotland|wales|sky\\s*sports|tnt\\s*sports|premier\\s*sports)(?:$|[\\s/_-])/i },
-                { name: 'Germania', re: /(?:^|[\\s/_-])(ger|deu|germany|deutschland|bundesliga|magenta\\s*sport)(?:$|[\\s/_-])/i },
-                { name: 'Francia', re: /(?:^|[\\s/_-])(fra|france|ligue\\s*1|canal\\+\\s*fr)(?:$|[\\s/_-])/i },
-                { name: 'Portogallo', re: /(?:^|[\\s/_-])(por|portugal|sport\\s*tv|liga\\s*portugal)(?:$|[\\s/_-])/i },
-                { name: 'Paesi Bassi', re: /(?:^|[\\s/_-])(ned|nld|netherlands|holland|ziggo|eredivisie)(?:$|[\\s/_-])/i },
+                { name: 'Italia', re: /(?:^|[\\s/_-])(ita|italia|serie\\s*a|serie\\s*b|sky\\s*go|sky\\s*sport|dazn\\s*ita|rai|mediaset|sportitalia)(?:$|[\\s/_-])/i },
+                { name: 'Germania', re: /(?:^|[\\s/_-])(ger|deu|germany|deutschland|bundesliga|2\\.?\\s*bundesliga|del|magenta\\s*sport)(?:$|[\\s/_-])/i },
+                { name: 'Spagna', re: /(?:^|[\\s/_-])(esp|spain|espana|españa|laliga|movistar)(?:$|[\\s/_-])/i },
+                { name: 'Regno Unito', re: /(?:^|[\\s/_-])(uk|gb|gbr|england|premier\\s*league|championship|sky\\s*sports|tnt\\s*sports)(?:$|[\\s/_-])/i },
+                { name: 'Francia', re: /(?:^|[\\s/_-])(fra|france|ligue\\s*1|ligue\\s*2)(?:$|[\\s/_-])/i },
+                { name: 'Portogallo', re: /(?:^|[\\s/_-])(por|portugal|liga\\s*portugal|sport\\s*tv)(?:$|[\\s/_-])/i },
+                { name: 'Paesi Bassi', re: /(?:^|[\\s/_-])(ned|nld|netherlands|holland|eredivisie|ziggo)(?:$|[\\s/_-])/i },
                 { name: 'Grecia', re: /(?:^|[\\s/_-])(gre|ell|greece|cosmote|novasports)(?:$|[\\s/_-])/i },
-                { name: 'Turchia', re: /(?:^|[\\s/_-])(tur|turkey|turchia|bein\\s*sports\\s*tr|s\\s*sport|tivibu)(?:$|[\\s/_-])/i },
-                { name: 'Polonia', re: /(?:^|[\\s/_-])(pol|poland|polonia|polsat|ekstraklasa)(?:$|[\\s/_-])/i },
-                { name: 'Repubblica Ceca', re: /(?:^|[\\s/_-])(cze|czech|oneplay|o2\\s*tv)(?:$|[\\s/_-])/i },
-                { name: 'Belgio', re: /(?:^|[\\s/_-])(bel|belgium|belgio|eleven\\s*sports|dazn\\s*be)(?:$|[\\s/_-])/i },
-                { name: 'Svizzera', re: /(?:^|[\\s/_-])(sui|che|switzerland|svizzera|blue\\s*sport)(?:$|[\\s/_-])/i },
-                { name: 'USA / Canada', re: /(?:^|[\\s/_-])(usa|us|canada|espn|fox\\s*sports|cbs\\s*sports|nbc|tsn)(?:$|[\\s/_-])/i },
-                { name: 'Brasile / LatAm', re: /(?:^|[\\s/_-])(bra|brazil|brasile|premiere|globo|espn\\s*br|star\\+)(?:$|[\\s/_-])/i },
-                { name: 'Medio Oriente', re: /(?:^|[\\s/_-])(arab|uae|saudi|qatar|ssc|bein\\s*connect)(?:$|[\\s/_-])/i },
+                { name: 'Turchia', re: /(?:^|[\\s/_-])(tur|turkey|turchia|super\\s*lig|s\\s*sport|tivibu)(?:$|[\\s/_-])/i },
+                { name: 'Polonia', re: /(?:^|[\\s/_-])(pol|poland|polonia|ekstraklasa|polsat)(?:$|[\\s/_-])/i },
+                { name: 'Repubblica Ceca', re: /(?:^|[\\s/_-])(cze|czech|oneplay)(?:$|[\\s/_-])/i },
+                { name: 'Belgio', re: /(?:^|[\\s/_-])(bel|belgium|belgio|jupiler)(?:$|[\\s/_-])/i },
+                { name: 'Svizzera', re: /(?:^|[\\s/_-])(sui|che|switzerland|svizzera|super\\s*league)(?:$|[\\s/_-])/i },
+                { name: 'USA / Canada', re: /(?:^|[\\s/_-])(usa|us|canada|mls|nba|nhl|nfl|espn)(?:$|[\\s/_-])/i },
+                { name: 'Brasile / LatAm', re: /(?:^|[\\s/_-])(bra|brazil|brasile|brasileirao|premiere)(?:$|[\\s/_-])/i },
             ];
 
             const detectCountry = (text) => {
@@ -210,10 +206,11 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
                 const raw = (
                     el.getAttribute('title') ||
                     el.getAttribute('aria-label') ||
+                    el.innerText ||
                     el.textContent ||
                     ''
                 ).replace(/\\s+/g, ' ').trim();
-                if (raw && raw.length < 140) return raw;
+                if (raw && raw.length >= 2 && raw.length < 160) return raw;
                 try {
                     const pathname = new URL(href).pathname;
                     const slug = pathname.split('/').filter(Boolean).pop() || href;
@@ -223,72 +220,68 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
                 }
             };
 
-            const isSkippableHref = (href) => {
+            const isSkippable = (href, name) => {
                 if (!href) return true;
                 if (href.startsWith('javascript:') || href.startsWith('#') || href.startsWith('mailto:')) return true;
-                if (/\\/(login|register|signup|logout|account|privacy|terms|contact|faq)(\\/|$|\\?)/i.test(href)) return true;
+                try {
+                    const u = new URL(href);
+                    if (u.hostname !== baseHost && !u.hostname.endsWith('.' + baseHost)) return true;
+                    const p = u.pathname.toLowerCase();
+                    if (
+                        p === '/' ||
+                        /^\\/(login|register|signup|logout|account|profilo|privacy|terms|cookie|contact|contatti|faq|leghe|leagues|home)(\\/|$)/.test(p)
+                    ) {
+                        return true;
+                    }
+                } catch {
+                    return true;
+                }
+                const lowName = (name || '').toLowerCase().trim();
+                if (!lowName || ['home', 'leghe', 'canali', 'channels', 'accedi', 'registrati', 'login'].includes(lowName)) {
+                    return true;
+                }
                 return false;
             };
 
             document.querySelectorAll('a[href]').forEach(a => {
+                if (maxItems !== null && items.length >= maxItems) return;
                 const href = a.href || '';
-                if (isSkippableHref(href) || seen.has(href)) return;
+                if (seen.has(href)) return;
 
+                const container = a.closest('tr, li, .card, .match, .event, .item, .row, section, div') || a.parentElement;
                 const metaText = [
                     a.getAttribute('title') || '',
                     a.getAttribute('aria-label') || '',
                     a.getAttribute('data-lang') || '',
                     a.getAttribute('data-country') || '',
                     a.closest('[data-country]')?.getAttribute('data-country') || '',
+                    container ? (container.innerText || container.textContent || '').slice(0, 220) : '',
                     a.textContent || ''
                 ].join(' ');
 
-                const country = detectCountry(href + ' ' + metaText);
-                const isTvPath = /\\/(tv-calcio-live|channels?|canali|live-tv|streams?)(\\b|\\/|$)/i.test(href);
-                const isMatchPath = /\\/(match|partita|game|evento|fixture|live)(\\/|-|_|$)/i.test(href);
+                const name = cleanName(a, href);
+                if (isSkippable(href, name)) return;
 
-                if (isTvPath) {
-                    if (maxChannels === null || tvChannels.length < maxChannels) {
-                        seen.add(href);
-                        tvChannels.push({
-                            url: href,
-                            name: cleanName(a, href),
-                            group: `Partitecc TV - ${country}`
-                        });
-                    }
-                } else if (isMatchPath) {
-                    if (maxMatches === null || matchItems.length < maxMatches) {
-                        seen.add(href);
-                        matchItems.push({
-                            url: href,
-                            name: cleanName(a, href),
-                            group: `Partitecc Live - ${country}`
-                        });
-                    }
-                }
+                const country = detectCountry(href + ' ' + metaText);
+                seen.add(href);
+                items.push({
+                    url: href,
+                    name,
+                    group: `Partitecc - ${country}`,
+                });
             });
 
-            return [...tvChannels, ...matchItems];
+            return items;
         }''',
-        {'maxChannels': max_channels, 'maxMatches': max_matches},
+        {'maxItems': max_items, 'baseHost': HOST},
     )
 
 
 async def get_channels(context):
     page = await context.new_page()
     try:
-        items = []
-        for path, label in [('/channels', '/channels'), ('/', 'home')]:
-            await page.goto(f'{BASE}{path}', wait_until='domcontentloaded', timeout=30000)
-            found = await _collect_items_from_page(page, label, MAX_CHANNELS, MAX_MATCHES)
-            seen_urls = {x['url'] for x in items}
-            for item in found:
-                if item['url'] not in seen_urls:
-                    items.append(item)
-                    seen_urls.add(item['url'])
-            if len(items) >= 20 and label == '/channels':
-                break
-        return items
+        await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
+        return await _collect_items_from_page(page, 'home', MAX_ITEMS)
     finally:
         await page.close()
 
