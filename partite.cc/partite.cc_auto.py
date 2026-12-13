@@ -38,7 +38,7 @@ UA = (
 HOST = 'www.partite.cc'
 BASE = f'https://{HOST}'
 
-ITALY_PATTERN = re.compile(r'-(ita|italia)(?:[/?#]|$)', re.IGNORECASE)
+ITALY_PATTERN = re.compile(r'(?:^|[-_/])(ita|italia)(?:[-_/?#]|$)', re.IGNORECASE)
 # ═══════════════════════════════════════════════════════════════
 
 
@@ -164,61 +164,75 @@ async def do_login(context):
         await page.close()
 
 
+async def _collect_from_page(page, label):
+    try:
+        await page.wait_for_load_state('networkidle', timeout=6000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(2000)
+
+    total_links = await page.locator('a[href]').count()
+    total_iframes = await page.locator('iframe').count()
+    print(f"  [DEBUG {label}] url={page.url} | a={total_links} | iframes={total_iframes}")
+
+    return await page.evaluate('''() => {
+        const out = [];
+        const seen = new Set();
+
+        const cleanName = (el, href) => {
+            const raw = (
+                el.getAttribute('title') ||
+                el.getAttribute('aria-label') ||
+                el.textContent ||
+                ''
+            ).replace(/\\s+/g, ' ').trim();
+            if (raw && raw.length < 120) return raw;
+            const slug = href.split('/').filter(Boolean).pop() || href;
+            return slug.replace(/-/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
+        };
+
+        const isItalianCandidate = (el, href) => {
+            if (!href || href.startsWith('javascript:') || href.startsWith('#')) return false;
+            const metaText = [
+                href,
+                el.getAttribute('title') || '',
+                el.getAttribute('aria-label') || '',
+                el.getAttribute('data-lang') || '',
+                el.getAttribute('data-country') || '',
+                el.textContent || ''
+            ].join(' ');
+            return /(?:^|[-_\\s/])(ita|italia)(?:[-_\\s/?#]|$)/i.test(metaText);
+        };
+
+        document.querySelectorAll('.chp-card').forEach(c => {
+            const a = c.querySelector('.chp-b') || c.querySelector('a[href]');
+            const n = c.querySelector('.chp-n') || a;
+            if (a && a.href && !seen.has(a.href) && isItalianCandidate(a, a.href)) {
+                seen.add(a.href);
+                out.push({ url: a.href, name: (n && n.textContent.trim()) || cleanName(a, a.href) });
+            }
+        });
+
+        document.querySelectorAll('a[href]').forEach(a => {
+            const href = a.href || '';
+            if (!seen.has(href) && isItalianCandidate(a, href)) {
+                seen.add(href);
+                out.push({ url: href, name: cleanName(a, href) });
+            }
+        });
+
+        return out;
+    }''')
+
+
 async def get_channels(context):
     page = await context.new_page()
     try:
         await page.goto(f'{BASE}/channels', wait_until='domcontentloaded', timeout=30000)
-        try:
-            await page.wait_for_selector(
-                '.chp-card, a[href*="/tv-calcio-live/"], a[href*="/channel"], a[href*="/watch"]',
-                timeout=8000,
-            )
-        except Exception:
-            pass
-        await page.wait_for_timeout(2500)
-
-        channels = await page.evaluate('''() => {
-            const out = [];
-            const seen = new Set();
-
-            const cleanName = (el, href) => {
-                const raw = (el.getAttribute('title') || el.textContent || '')
-                    .replace(/\\s+/g, ' ')
-                    .trim();
-                if (raw) return raw;
-                const slug = href.split('/').filter(Boolean).pop() || href;
-                return slug.replace(/-/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
-            };
-
-            document.querySelectorAll('.chp-card').forEach(c => {
-                const a = c.querySelector('.chp-b') || c.querySelector('a[href]');
-                const n = c.querySelector('.chp-n') || a;
-                if (a && a.href && !seen.has(a.href)) {
-                    seen.add(a.href);
-                    out.push({ url: a.href, name: (n && n.textContent.trim()) || cleanName(a, a.href) });
-                }
-            });
-
-            document.querySelectorAll('a[href*="/tv-calcio-live/"]').forEach(a => {
-                const href = a.href || '';
-                if (href && !seen.has(href)) {
-                    seen.add(href);
-                    out.push({ url: href, name: cleanName(a, href) });
-                }
-            });
-
-            if (out.length === 0) {
-                document.querySelectorAll('a[href]').forEach(a => {
-                    const href = a.href || '';
-                    if (/-(ita|italia)(?:[/?#]|$)/i.test(href) && !seen.has(href)) {
-                        seen.add(href);
-                        out.push({ url: href, name: cleanName(a, href) });
-                    }
-                });
-            }
-
-            return out;
-        }''')
+        channels = await _collect_from_page(page, '/channels')
+        if not channels:
+            await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
+            channels = await _collect_from_page(page, 'home')
         return channels
     finally:
         await page.close()
@@ -261,7 +275,6 @@ async def extract_one(context, ch, results, lock, progress):
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
 
-        # Prova a cliccare eventuali pulsanti/player se presenti
         for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
             try:
                 loc = page.locator(sel).first
@@ -344,12 +357,8 @@ async def run_scraper():
         ok = await do_login(context)
         print(f"{'Login OK' if ok else 'Login DUBBIO'}")
 
-        channels_all = await get_channels(context)
-        channels = [
-            c for c in channels_all
-            if ITALY_PATTERN.search(c['url']) or ITALY_PATTERN.search(c['name'])
-        ]
-        print(f"Canali italiani: {len(channels)} / {len(channels_all)} totali")
+        channels = await get_channels(context)
+        print(f"Canali italiani trovati: {len(channels)}")
 
         progress['total'] = len(channels)
 
