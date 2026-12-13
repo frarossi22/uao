@@ -1,4 +1,3 @@
-
 import asyncio
 import hashlib
 import os
@@ -30,8 +29,8 @@ ONLY_ITALIA = True
 MAX_ITEMS = None
 
 PARALLEL = 4
-WAIT_SEC = 7
-HARD_TIMEOUT = 14
+WAIT_SEC = 8
+HARD_TIMEOUT = 15
 DELAY_SEC = 0.1
 PAGE_TIMEOUT = 12000
 HEADLESS = True
@@ -159,6 +158,7 @@ async def do_login(context):
         await page.wait_for_timeout(2500)
         cookies = await context.cookies()
         names = [c['name'] for c in cookies]
+        print(f"  [DEBUG login] post_url={page.url} | cookies={names}", flush=True)
         return any('ark' in n or 'session' in n or 'token' in n for n in names)
     finally:
         await page.close()
@@ -179,7 +179,7 @@ async def _collect_items_from_page(page, label, max_items):
             const seen = new Set();
             const items = [];
 
-            const italiaRe = /(?:^|[\\s/_-]|\\()(ita|italia|serie\\s*a|serie\\s*b|sky\\s*go|sky\\s*sport|dazn\\s*ita|rai|mediaset|sportitalia|now\\s*tv)(?:$|[\\s/_-]|\\))/i;
+            const italiaRe = /(ita|italia|\(ita\)|serie\\s*[abc]|sky\\s*(sport|calcio|go|uno|arena)|dazn|rai\\s*(1|2|3|sport)|mediaset|canale\\s*5|italia\\s*1|sportitalia|now\\s*tv|lba)/i;
 
             const isFutureOrScheduled = (text) => {
                 const t = (text || '').trim();
@@ -216,7 +216,7 @@ async def _collect_items_from_page(page, label, max_items):
                     if (
                         p === '/' ||
                         p === '/channels' ||
-                        /^\\/(login|register|signup|logout|account|profilo|privacy|terms|cookie|contact|contatti|faq|leghe|leagues|home)(\\/|$)/.test(p)
+                        /^\\/(login|register|signup|logout|account|profilo|privacy|terms|cookie|contact|contatti|faq|leghe|leagues|home|films|series)(\\/|$)/.test(p)
                     ) {
                         return true;
                     }
@@ -224,13 +224,13 @@ async def _collect_items_from_page(page, label, max_items):
                     return true;
                 }
                 const lowName = (name || '').toLowerCase().trim();
-                if (!lowName || ['home', 'leghe', 'canali', 'channels', 'accedi', 'registrati', 'login'].includes(lowName)) {
+                if (!lowName || ['home', 'leghe', 'canali', 'channels', 'accedi', 'registrati', 'login', 'film', 'serie tv'].includes(lowName)) {
                     return true;
                 }
                 if (isFutureOrScheduled(name) || isFutureOrScheduled(fullText)) {
                     return true;
                 }
-                if (onlyItalia && !italiaRe.test(href + ' ' + fullText)) {
+                if (onlyItalia && !italiaRe.test(href + ' ' + name + ' ' + fullText)) {
                     return true;
                 }
                 return false;
@@ -313,12 +313,16 @@ async def extract_one(context, ch, results, seen_streams, lock, progress):
 
     captured = []
     response_ok = []
+    seen_urls_debug = []
 
     def on_request(req):
         try:
             u = req.url
             if is_valid_stream_url(u) and u not in captured:
                 captured.append(u)
+            if len(seen_urls_debug) < 6 and any(k in u.lower() for k in ['m3u8', 'embed', 'player', 'stream', 'ark']):
+                if u not in seen_urls_debug:
+                    seen_urls_debug.append(u)
         except Exception:
             pass
 
@@ -336,7 +340,6 @@ async def extract_one(context, ch, results, seen_streams, lock, progress):
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
 
-        # Attende l'iframe del player (es. /__p/embed/player?config=...) se presente
         try:
             await page.wait_for_selector('iframe[src*="/__p/embed/player"], iframe[allowfullscreen]', timeout=4000)
         except Exception:
@@ -376,10 +379,11 @@ async def extract_one(context, ch, results, seen_streams, lock, progress):
                 n = progress['ok'] + progress['ko'] + progress['dup']
             print(f"  {status_tag} [{n:03d}/{progress['total']}] ({group}) {name}", flush=True)
         else:
+            frames_src = [f.url for f in page.frames if f != page.main_frame]
             async with lock:
                 progress['ko'] += 1
                 n = progress['ok'] + progress['ko'] + progress['dup']
-            print(f"  XX  [{n:03d}/{progress['total']}] {name}", flush=True)
+            print(f"  XX  [{n:03d}/{progress['total']}] {name} | frames={frames_src} | net={seen_urls_debug}", flush=True)
 
     except Exception as e:
         async with lock:
