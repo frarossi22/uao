@@ -18,7 +18,6 @@ EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
 OUTPUT_FILE = 'partite.cc_italy.m3u'
-
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
@@ -26,10 +25,10 @@ MAX_CHANNELS = 12
 MAX_MATCHES = 19
 
 PARALLEL = 6
-WAIT_SEC = 10
-HARD_TIMEOUT = 18
+WAIT_SEC = 15
+HARD_TIMEOUT = 25
 DELAY_SEC = 0.2
-PAGE_TIMEOUT = 15000
+PAGE_TIMEOUT = 25000
 HEADLESS = True
 
 UA = (
@@ -52,7 +51,6 @@ DNS_BLACKLIST = {
     '127.0.0.1', '0.0.0.0'
 }
 
-
 def is_valid_site_ip(ip):
     if ip in DNS_BLACKLIST:
         return False
@@ -67,7 +65,6 @@ def is_valid_site_ip(ip):
         except Exception:
             pass
     return True
-
 
 def resolve_ipv4(host):
     ips = []
@@ -105,9 +102,6 @@ def resolve_ipv4(host):
     return ips
 
 
-# ═══════════════════════════════════════════════════════════════
-#  FIX REGIONE
-# ═══════════════════════════════════════════════════════════════
 def fix_url_region(url):
     m = re.search(r'[?&]ark_r=([^&]+)', url)
     if not m:
@@ -121,7 +115,7 @@ def fix_url_region(url):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  SCRAPER
+#  LOGIN
 # ═══════════════════════════════════════════════════════════════
 async def do_login(context):
     page = await context.new_page()
@@ -162,21 +156,19 @@ async def do_login(context):
         await page.close()
 
 
-# ─────────────────────────────────────────────────────────────
-#  ESTRAZIONE SEZIONE ITALIA (data-gl-country="Italy")
-# ─────────────────────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════
+#  ESTRAZIONE MATCH ITALIANI
+# ═══════════════════════════════════════════════════════════════
 async def _collect_italy_items(page, label, max_matches):
-    """Estrae i match italiani usando gli attributi data-gl-* reali del sito."""
     try:
         await page.wait_for_load_state('networkidle', timeout=6000)
     except Exception:
         pass
-    await page.wait_for_timeout(1500)
+    await page.wait_for_timeout(2000)
 
-    # Debug
     total_sec = await page.locator('section.gl-cmp').count()
     italy_sec = await page.locator('section.gl-cmp[data-gl-country="Italy"]').count()
-    print(f"  [DEBUG {label}] url={page.url} | sezioni={total_sec} | sezioni Italy={italy_sec}", flush=True)
+    print(f"  [DEBUG {label}] sezioni={total_sec} | Italy={italy_sec}", flush=True)
 
     items = await page.evaluate(
         '''({ maxMatches }) => {
@@ -192,7 +184,6 @@ async def _collect_italy_items(page, label, max_matches):
                     if (!href || seen.has(href)) return;
                     if (out.length >= maxMatches) return;
 
-                    // Nome: "Casa - Ospiti"
                     const teams = a.querySelectorAll('.gl-nm');
                     let name = '';
                     if (teams.length >= 2) {
@@ -201,7 +192,6 @@ async def _collect_italy_items(page, label, max_matches):
                         name = (a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
                     }
 
-                    // Aggiungi orario se disponibile
                     const tEl = a.querySelector('.gl-t');
                     const timeStr = tEl ? tEl.textContent.trim() : '';
                     if (timeStr) name = `${name} (${timeStr})`;
@@ -229,16 +219,10 @@ async def _collect_italy_items(page, label, max_matches):
 
 
 async def get_channels(context):
-    """
-    Estrae i match italiani dalla sezione data-gl-country="Italy".
-    Prova home -> /leagues come fallback.
-    """
     page = await context.new_page()
     try:
-        # ── Tentativo 1: home ──
         await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
         try:
-            # Prova a cliccare il pill "Italia" (se presente) per attivare il filtro
             pill = page.locator('button.gl-pill[data-gl-v="Italy"]').first
             if await pill.count() > 0:
                 try:
@@ -246,7 +230,7 @@ async def get_channels(context):
                     await page.wait_for_timeout(1200)
                     print("  [INFO] filtro 'Italia' cliccato", flush=True)
                 except Exception as e:
-                    print(f"  [WARN] click filtro Italia: {e}", flush=True)
+                    print(f"  [WARN] click filtro: {e}", flush=True)
         except Exception:
             pass
 
@@ -254,7 +238,6 @@ async def get_channels(context):
         if items:
             return items
 
-        # ── Tentativo 2: /leagues ──
         print("  [INFO] nessun match in home, provo /leagues", flush=True)
         await page.goto(f'{BASE}/leagues', wait_until='domcontentloaded', timeout=30000)
         items = await _collect_italy_items(page, '/leagues', MAX_MATCHES)
@@ -263,25 +246,34 @@ async def get_channels(context):
         await page.close()
 
 
+# ═══════════════════════════════════════════════════════════════
+#  VALIDAZIONE STREAM (CORRETTA)
+# ═══════════════════════════════════════════════════════════════
 def is_valid_stream_url(u):
     if not u:
         return False
     if '.m3u8' not in u and '.mpd' not in u:
         return False
+    # Scarta token vuoto
     if 'token=' in u:
         m = re.search(r'token=([^&]*)', u)
-        if not m or not m.group(1) or not m.group(1).strip():
+        if not m or not m.group(1).strip():
             return False
+    # Scarta exp=0 (stream non attivo)
+    if 'exp=0' in u:
+        return False
     return True
 
 
+# ═══════════════════════════════════════════════════════════════
+#  ESTRAZIONE STREAM (CON SELEZIONE MIGLIORATA)
+# ═══════════════════════════════════════════════════════════════
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
     url = ch['url']
     group = ch.get('group', 'Partitecc')
 
     page = await context.new_page()
-
     captured = []
     response_ok = []
 
@@ -321,12 +313,20 @@ async def extract_one(context, ch, results, lock, progress):
             if response_ok:
                 break
             if captured:
-                await page.wait_for_timeout(500)
+                await page.wait_for_timeout(700)
                 break
             await page.wait_for_timeout(250)
             waited_ms += 250
 
-        chosen = response_ok[0] if response_ok else (captured[0] if captured else None)
+        # CORREZIONE: preferisci response_ok, altrimenti captured valido
+        chosen = None
+        if response_ok:
+            chosen = response_ok[0]
+        elif captured:
+            for u in captured:
+                if is_valid_stream_url(u):
+                    chosen = u
+                    break
 
         if chosen:
             fixed = fix_url_region(chosen)
@@ -376,6 +376,7 @@ async def run_scraper(resolved_ips):
         launch_args = [
             '--disable-ipv6',
             '--disable-features=UseDnsHttpsSvcb',
+            '--disable-blink-features=AutomationControlled',
             f'--host-resolver-rules={host_rules}',
         ]
 
@@ -384,6 +385,8 @@ async def run_scraper(resolved_ips):
             user_agent=UA,
             viewport={'width': 1280, 'height': 720},
             ignore_https_errors=True,
+            locale='it-IT',
+            timezone_id='Europe/Rome',
         )
 
         ok = await do_login(context)
@@ -391,7 +394,6 @@ async def run_scraper(resolved_ips):
 
         items = await get_channels(context)
         print(f"Elementi italiani selezionati: {len(items)}", flush=True)
-
         progress['total'] = len(items)
 
         if not items:
@@ -414,15 +416,27 @@ async def run_scraper(resolved_ips):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  SALVATAGGIO M3U
+#  SALVATAGGIO M3U (CON DEDUPLICAZIONE)
 # ═══════════════════════════════════════════════════════════════
 def save_m3u(results, path):
+    seen = set()
+    unique = []
+    for name, url, group in results:
+        # Chiave di dedup: rimuovi token e exp (cambiano ad ogni run)
+        key = re.sub(r'token=[^&]*', 'token=X', url)
+        key = re.sub(r'exp=\d+', 'exp=X', key)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append((name, url, group))
+
     with open(path, 'w', encoding='utf-8') as f:
         f.write('#EXTM3U\n')
-        for name, url, group in results:
+        for name, url, group in unique:
             f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
             f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
             f.write(f'{url}\n')
+    print(f"File salvato: {path} ({len(unique)} unici su {len(results)} totali)", flush=True)
 
 
 def file_hash(path):
@@ -470,7 +484,7 @@ def upload_to_drive(service, file_id, local_path):
 # ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
-    print(f" Partite.cc scraper - ITALY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f" Partite.cc scraper - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 50, flush=True)
 
     resolved_ips = resolve_ipv4(HOST)
@@ -480,20 +494,17 @@ async def main():
         print("Nessun IP IPv4 valido trovato.", flush=True)
         return
 
-    # ── 1. Scraper ──
     results = await run_scraper(resolved_ips)
 
     if not results:
         print("Nessun risultato. Stop.", flush=True)
         return
 
-    # ── 2. Salva M3U locale ──
     save_m3u(results, OUTPUT_FILE)
     local_hash = file_hash(OUTPUT_FILE)
     print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
     print(f"Hash locale:  {local_hash[:16]}...", flush=True)
 
-    # ── 3. Confronta con Drive ──
     print("\nControllo se il file su Drive e' cambiato...", flush=True)
     service = get_drive_service()
     remote_hash = drive_file_hash(service, DRIVE_FILE_ID)
@@ -503,8 +514,6 @@ async def main():
         return
 
     print("Contenuto DIVERSO (o file assente). Carico su Drive...", flush=True)
-
-    # ── 4. Upload ──
     upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
     print("Upload completato!", flush=True)
 
