@@ -25,7 +25,6 @@ TOKEN_FILE = 'token.json'
 
 CHANNELS_URL = 'https://www.partite.cc/channels'
 
-# Solo canali TV italiani (niente partite/eventi, niente futuro, niente altri paesi)
 ONLY_ITALIA_CHANNELS = True
 MAX_ITEMS = None
 
@@ -192,13 +191,13 @@ async def do_login(context):
         names = [c['name'] for c in cookies]
         body_text = ''
         try:
-            body_text = (await page.inner_text('body'))[:400]
+            body_text = re.sub(r'\s+', ' ', (await page.inner_text('body')))[:240]
         except Exception:
             pass
         has_err = bool(re.search(r'(errore|invalid|wrong|credenziali|password|not found)', body_text, re.I))
         print(
             f"  [DEBUG login] user_ok={user_filled} pass_ok={pass_filled} "
-            f"post_url={page.url} | err={has_err} | cookies={names}",
+            f"post_url={page.url} | err={has_err} | cookies={names} | msg={body_text}",
             flush=True,
         )
         logged_in = ('/login' not in page.url) or (len(names) > 1 and not has_err)
@@ -221,9 +220,9 @@ async def _collect_items_from_page(page, label, max_items):
         '''({ maxItems, baseHost, onlyItaliaChannels }) => {
             const seen = new Set();
             const items = [];
+            const sampleMatches = [];
 
-            // Canali TV italiani veri (esclude partite, eventi LIVE e date future)
-            const italiaChannelRe = /(?:\\(\\s*it(?:a|alia)?\\s*\\)|\\bitalia\\b|\\bita\\b|\\bsky\\s*(?:sport|calcio|go|uno|arena|motogp|f1)\\b|\\bdazn\\s*(?:1|2|3|ita|italia)\\b|\\brai\\s*(?:1|2|3|sport)\\b|\\bmediaset\\b|\\bcanale\\s*5\\b|\\bitalia\\s*1\\b|\\bsportitalia\\b|\\bnow\\s*tv\\b|\\blba\\s*tv\\b)/i;
+            const italiaChannelRe = /(?:\\(\\s*it(?:a|alia)?\\s*\\)|\\bitalia\\b|\\bita\\b|\\bsky\\s*(?:sport|calcio|go|uno|arena|motogp|f1|cinema|tg24)?\\b|\\bdazn\\b|\\brai\\s*(?:1|2|3|sport|news|movie|premium)?\\b|\\bmediaset\\b|\\bcanale\\s*5\\b|\\bitalia\\s*1\\b|\\bsportitalia\\b|\\bnow\\s*tv\\b|\\blba\\b|\\bserie\\s*[abc]\\b)/i;
 
             const foreignTagRe = /\\(\\s*(?:alb|aut|bel|bih|bra|bul|can|che|cos|cro|cze|deu|dnk|ell|esp|fra|gbr|ger|gre|hrv|irl|mex|ned|nld|pol|por|prt|rom|rou|srb|svk|svn|tur|uk|usa)\\s*\\)/i;
 
@@ -231,7 +230,6 @@ async def _collect_items_from_page(page, label, max_items):
                 const h = (href || '').toLowerCase();
                 const n = (name || '').toLowerCase().trim();
                 if (/partita-in-diretta|match|event|vs-/.test(h)) return true;
-                if (/\\bvs\\b|\\b–\\b|\\b-\\s+/.test(n) && n.startsWith('live')) return true;
                 if (n.startsWith('live ') && !italiaChannelRe.test(n)) return true;
                 return false;
             };
@@ -251,7 +249,7 @@ async def _collect_items_from_page(page, label, max_items):
                     el.textContent ||
                     ''
                 ).replace(/\\s+/g, ' ').trim();
-                if (raw && raw.length >= 2 && raw.length < 120) return raw;
+                if (raw && raw.length >= 2 && raw.length < 140) return raw;
                 try {
                     const pathname = new URL(href).pathname;
                     const slug = pathname.split('/').filter(Boolean).pop() || href;
@@ -290,18 +288,31 @@ async def _collect_items_from_page(page, label, max_items):
                 }
                 if (onlyItaliaChannels) {
                     if (isMatchOrEvent(href, name)) return true;
-                    if (!italiaChannelRe.test(name + ' ' + href)) return true;
+                    if (!italiaChannelRe.test(name + ' ' + href + ' ' + fullText)) return true;
                 }
                 return false;
             };
 
             document.querySelectorAll('a[href]').forEach(a => {
-                if (maxItems !== null && items.length >= maxItems) return;
                 const href = a.href || '';
-                if (seen.has(href)) return;
-
                 const name = cleanName(a, href);
-                if (isSkippable(href, name, name)) return;
+                const container = a.closest('tr, li, .card, .match, .event, .item, .row, section, div') || a.parentElement;
+                const metaText = [
+                    a.getAttribute('title') || '',
+                    a.getAttribute('aria-label') || '',
+                    a.getAttribute('data-lang') || '',
+                    a.getAttribute('data-country') || '',
+                    container ? (container.innerText || container.textContent || '').slice(0, 120) : '',
+                    a.textContent || ''
+                ].join(' ');
+
+                if (sampleMatches.length < 15 && /ita|dazn|sky|rai|tv/i.test(name + ' ' + href)) {
+                    sampleMatches.push({ name: name.slice(0, 60), href: href.slice(0, 80) });
+                }
+
+                if (maxItems !== null && items.length >= maxItems) return;
+                if (seen.has(href)) return;
+                if (isSkippable(href, name, metaText)) return;
 
                 seen.add(href);
                 items.push({
@@ -311,10 +322,13 @@ async def _collect_items_from_page(page, label, max_items):
                 });
             });
 
-            return items;
+            return { items, sampleMatches };
         }''',
         {'maxItems': max_items, 'baseHost': HOST, 'onlyItaliaChannels': ONLY_ITALIA_CHANNELS},
-    )
+    ).then(res => {
+        print(f"  [DEBUG {label}] sample={res.get('sampleMatches')}", flush=True)
+        return res.get('items', [])
+    })
 
 
 async def get_channels(context):
