@@ -25,14 +25,14 @@ TOKEN_FILE = 'token.json'
 
 CHANNELS_URL = 'https://www.partite.cc/channels'
 
-# None = prende tutti i canali validi trovati su /channels; oppure imposta un numero
+# Imposta un numero (es. 120) per limitare i canali per ciclo, oppure None per tutti
 MAX_ITEMS = None
 
-PARALLEL = 6
-WAIT_SEC = 12
-HARD_TIMEOUT = 20
-DELAY_SEC = 0.2
-PAGE_TIMEOUT = 15000
+PARALLEL = 4
+WAIT_SEC = 6
+HARD_TIMEOUT = 12
+DELAY_SEC = 0.1
+PAGE_TIMEOUT = 10000
 HEADLESS = True
 
 UA = (
@@ -165,10 +165,10 @@ async def do_login(context):
 
 async def _collect_items_from_page(page, label, max_items):
     try:
-        await page.wait_for_load_state('networkidle', timeout=6000)
+        await page.wait_for_load_state('networkidle', timeout=5000)
     except Exception:
         pass
-    await page.wait_for_timeout(2000)
+    await page.wait_for_timeout(1500)
 
     total_links = await page.locator('a[href]').count()
     print(f"  [DEBUG {label}] url={page.url} | a={total_links}", flush=True)
@@ -179,21 +179,30 @@ async def _collect_items_from_page(page, label, max_items):
             const items = [];
 
             const countryRules = [
-                { name: 'Italia', re: /(?:^|[\\s/_-])(ita|italia|serie\\s*a|serie\\s*b|sky\\s*go|sky\\s*sport|dazn\\s*ita|rai|mediaset|sportitalia)(?:$|[\\s/_-])/i },
-                { name: 'Germania', re: /(?:^|[\\s/_-])(ger|deu|germany|deutschland|bundesliga|2\\.?\\s*bundesliga|del|magenta\\s*sport)(?:$|[\\s/_-])/i },
-                { name: 'Spagna', re: /(?:^|[\\s/_-])(esp|spain|espana|españa|laliga|movistar)(?:$|[\\s/_-])/i },
-                { name: 'Regno Unito', re: /(?:^|[\\s/_-])(uk|gb|gbr|england|premier\\s*league|championship|sky\\s*sports|tnt\\s*sports)(?:$|[\\s/_-])/i },
-                { name: 'Francia', re: /(?:^|[\\s/_-])(fra|france|ligue\\s*1|ligue\\s*2)(?:$|[\\s/_-])/i },
-                { name: 'Portogallo', re: /(?:^|[\\s/_-])(por|portugal|liga\\s*portugal|sport\\s*tv)(?:$|[\\s/_-])/i },
-                { name: 'Paesi Bassi', re: /(?:^|[\\s/_-])(ned|nld|netherlands|holland|eredivisie|ziggo)(?:$|[\\s/_-])/i },
-                { name: 'Grecia', re: /(?:^|[\\s/_-])(gre|ell|greece|cosmote|novasports)(?:$|[\\s/_-])/i },
-                { name: 'Turchia', re: /(?:^|[\\s/_-])(tur|turkey|turchia|super\\s*lig|s\\s*sport|tivibu)(?:$|[\\s/_-])/i },
-                { name: 'Polonia', re: /(?:^|[\\s/_-])(pol|poland|polonia|ekstraklasa|polsat)(?:$|[\\s/_-])/i },
-                { name: 'Repubblica Ceca', re: /(?:^|[\\s/_-])(cze|czech|oneplay)(?:$|[\\s/_-])/i },
-                { name: 'Belgio', re: /(?:^|[\\s/_-])(bel|belgium|belgio|jupiler)(?:$|[\\s/_-])/i },
-                { name: 'Svizzera', re: /(?:^|[\\s/_-])(sui|che|switzerland|svizzera|super\\s*league)(?:$|[\\s/_-])/i },
-                { name: 'USA / Canada', re: /(?:^|[\\s/_-])(usa|us|canada|mls|nba|nhl|nfl|espn)(?:$|[\\s/_-])/i },
-                { name: 'Brasile / LatAm', re: /(?:^|[\\s/_-])(bra|brazil|brasile|brasileirao|premiere)(?:$|[\\s/_-])/i },
+                { name: 'Italia', re: /(?:^|[\\s/_-]|\\()(ita|italia|serie\\s*a|serie\\s*b|sky\\s*go|sky\\s*sport|dazn\\s*ita|rai|mediaset|sportitalia)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Regno Unito', re: /(?:^|[\\s/_-]|\\()(uk|gb|gbr|england|scotland|wales|premier\\s*league|championship|sky\\s*sports|tnt\\s*sports|bbc|itv)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Portogallo', re: /(?:^|[\\s/_-]|\\()(por|prt|portugal|liga\\s*portugal|sport\\s*tv|sporttv)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Spagna', re: /(?:^|[\\s/_-]|\\()(esp|spain|espana|españa|laliga|movistar)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Francia', re: /(?:^|[\\s/_-]|\\()(fra|fra|france|ligue\\s*1|ligue\\s*2|canal\\+|bein\\s*sports\\s*fr)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Germania', re: /(?:^|[\\s/_-]|\\()(ger|deu|germany|deutschland|bundesliga|2\\.?\\s*bundesliga|3\\.?\\s*liga|del|magenta\\s*sport|sport1)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Danimarca', re: /(?:^|[\\s/_-]|\\()(den|dnk|denmark|danimarca|superligaen|tv2\\s*sport|viaplay)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Polonia', re: /(?:^|[\\s/_-]|\\()(pol|poland|polonia|ekstraklasa|polsat|canal\\+\\s*sport\\s*pol)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Turchia', re: /(?:^|[\\s/_-]|\\()(tur|turkey|turchia|super\\s*lig|s\\s*sport|tivibu|trt\\s*spor)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Bosnia', re: /(?:^|[\\s/_-]|\\()(bih|bosnia|bosnia\\s*and\\s*herzegovina|bosnia-herzegovina)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Canada', re: /(?:^|[\\s/_-]|\\()(can|canada|tsn|sportsnet)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Argentina', re: /(?:^|[\\s/_-]|\\()(arg|argentina|liga\\s*profesional|tyc\\s*sports)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Bulgaria', re: /(?:^|[\\s/_-]|\\()(bul|bulgaria|diema\\s*sport|bnt)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Messico', re: /(?:^|[\\s/_-]|\\()(mex|mexico|messico|liga\\s*mx|tudn)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Romania', re: /(?:^|[\\s/_-]|\\()(rou|rom|romania|superliga\\s*rom|digi\\s*sport|prima\\s*sport)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Slovacchia', re: /(?:^|[\\s/_-]|\\()(svk|slovakia|slovacchia|nike\\s*liga)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Stati Uniti', re: /(?:^|[\\s/_-]|\\()(usa|us|united\\s*states|stati\\s*uniti|mls|nba|nhl|nfl|espn)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Svizzera', re: /(?:^|[\\s/_-]|\\()(sui|che|switzerland|svizzera|srf|rts|rsi)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Austria', re: /(?:^|[\\s/_-]|\\()(aut|austria|bundesliga\\s*at|orf|sky\\s*sport\\s*austria)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Croazia', re: /(?:^|[\\s/_-]|\\()(cro|hrv|croatia|croazia|hnl|maxsport)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Grecia', re: /(?:^|[\\s/_-]|\\()(gre|ell|greece|grecia|cosmote|novasports)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Irlanda', re: /(?:^|[\\s/_-]|\\()(irl|ire|ireland|irlanda|rte|loi)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Serbia', re: /(?:^|[\\s/_-]|\\()(srb|serbia|super\\s*liga\\s*srb|arena\\s*sport)(?:$|[\\s/_-]|\\))/i },
+                { name: 'Slovenia', re: /(?:^|[\\s/_-]|\\()(svn|slo|slovenia|prva\\s*liga|sport\\s*klub)(?:$|[\\s/_-]|\\))/i },
             ];
 
             const detectCountry = (text) => {
@@ -360,7 +369,7 @@ async def extract_one(context, ch, results, seen_streams, lock, progress):
             if response_ok:
                 break
             if captured:
-                await page.wait_for_timeout(500)
+                await page.wait_for_timeout(400)
                 break
             await page.wait_for_timeout(250)
             waited_ms += 250
@@ -436,7 +445,7 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_channels(context)
-        print(f"Canali selezionati da /channels (tutti i paesi): {len(items)}", flush=True)
+        print(f"Canali selezionati da /channels (elenco paesi aggiornato): {len(items)}", flush=True)
 
         progress['total'] = len(items)
 
