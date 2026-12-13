@@ -449,6 +449,3 @@ if __name__ == '__main__':
     except Exception:
         print("\nERRORE FATALE:\n")
         print(traceback.format_exc())
-```[cite: 2]
-
-Salva il file, fai push su GitHub e avvia il workflow su **Actions**. Quando gira, dimmi pure cosa stampa la riga `[DEBUG /channels]` e se trova canali.
