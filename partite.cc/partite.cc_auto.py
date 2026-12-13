@@ -1,446 +1,517 @@
-import argparse
-import json
-import logging
+import asyncio
+import hashlib
 import os
-import signal
-import sys
-import time
-from collections import Counter
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List
-from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, sync_playwright
+import re
+import socket
+import traceback
+from datetime import datetime
+from playwright.async_api import async_playwright
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+# ═══════════════════════════════════════════════════════════════
+#  CONFIGURAZIONE
+# ═══════════════════════════════════════════════════════════════
+EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
+PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
+
+OUTPUT_FILE = 'partite.cc_italy.m3u'
+
+DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
+TOKEN_FILE = 'token.json'
+
+MAX_CHANNELS = 12
+MAX_MATCHES = 19
+
+PARALLEL = 6
+WAIT_SEC = 10
+HARD_TIMEOUT = 18
+DELAY_SEC = 0.2
+PAGE_TIMEOUT = 15000
+HEADLESS = True
+
+UA = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/120.0.0.0 Safari/537.36'
+)
+
+HOST = 'www.partite.cc'
+BASE = f'https://{HOST}'
+# ═══════════════════════════════════════════════════════════════
 
 
-STOP_REQUESTED = False
+# ═══════════════════════════════════════════════════════════════
+#  RISOLUZIONE IPv4
+# ═══════════════════════════════════════════════════════════════
+DNS_BLACKLIST = {
+    '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
+    '9.9.9.9', '208.67.222.222', '208.67.220.220',
+    '127.0.0.1', '0.0.0.0'
+}
 
 
-def handle_signal(signum, _frame):
-    """Imposta il flag di arresto ordinato alla ricezione di SIGINT o SIGTERM."""
-    global STOP_REQUESTED
-    STOP_REQUESTED = True
-    logging.warning("Ricevuto segnale %s: completamento del ciclo in corso e chiusura...", signum)
-
-
-def setup_logging(log_file: Path) -> None:
-    """Configura logging su console e su file."""
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    formatter = logging.Formatter(
-        fmt="%(asctime)s | %(levelname)-8s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-
-    root_logger = logging.getLogger()
-    root_logger.setLevel(logging.INFO)
-    root_logger.handlers.clear()
-
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
-
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
-    file_handler.setFormatter(formatter)
-
-    root_logger.addHandler(console_handler)
-    root_logger.addHandler(file_handler)
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def collect_dom_diagnostics(page: Page) -> Dict[str, Any]:
-    """Esegue script JS nel contesto della pagina per raccogliere metadati e struttura DOM."""
-    return page.evaluate(
-        """
-        () => {
-            const safeText = (el) => (el && el.innerText ? el.innerText.trim().slice(0, 120) : '');
-
-            const metaTags = Array.from(document.querySelectorAll('meta')).map(m => ({
-                name: m.getAttribute('name') || null,
-                property: m.getAttribute('property') || null,
-                content: (m.getAttribute('content') || '').slice(0, 200)
-            }));
-
-            const scripts = Array.from(document.querySelectorAll('script')).map(s => ({
-                src: s.src || null,
-                type: s.type || 'text/javascript',
-                async: Boolean(s.async),
-                defer: Boolean(s.defer),
-                inlineLength: s.src ? 0 : (s.textContent || '').length
-            }));
-
-            const iframes = Array.from(document.querySelectorAll('iframe')).map(f => ({
-                id: f.id || null,
-                name: f.name || null,
-                src: f.src || null,
-                sandbox: f.getAttribute('sandbox') || null
-            }));
-
-            const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map(a => ({
-                text: safeText(a),
-                href: a.href
-            }));
-
-            const navEntries = performance.getEntriesByType('navigation');
-            const navTiming = navEntries && navEntries.length > 0 ? {
-                type: navEntries[0].type,
-                domContentLoadedMs: Math.round(navEntries[0].domContentLoadedEventEnd),
-                loadEventMs: Math.round(navEntries[0].loadEventEnd),
-                transferSize: navEntries[0].transferSize
-            } : null;
-
-            return Promise.resolve({
-                title: document.title,
-                url: window.location.href,
-                readyState: document.readyState,
-                userAgent: navigator.userAgent,
-                language: navigator.language,
-                viewport: {
-                    width: window.innerWidth,
-                    height: window.innerHeight
-                },
-                counts: {
-                    links: document.querySelectorAll('a[href]').length,
-                    scripts: scripts.length,
-                    iframes: iframes.length,
-                    images: document.querySelectorAll('img').length,
-                    videos: document.querySelectorAll('video').length
-                },
-                navigationTiming: navTiming,
-                metaTags: metaTags.slice(0, 30),
-                scripts: scripts.slice(0, 50),
-                iframes: iframes.slice(0, 20),
-                sampleLinks: links
-            });
-        }
-        """
-    )
-
-
-def summarize_network(events: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Calcola statistiche sintetiche sugli eventi di rete raccolti."""
-    by_resource = Counter()
-    by_status = Counter()
-    by_domain = Counter()
-
-    for ev in events:
-        url = ev.get("url", "")
+def is_valid_site_ip(ip):
+    if ip in DNS_BLACKLIST:
+        return False
+    if ip.startswith('127.') or ip.startswith('0.'):
+        return False
+    if ip.startswith('10.') or ip.startswith('192.168.'):
+        return False
+    if ip.startswith('172.'):
         try:
-            host = url.split("://", 1)[1].split("/", 1)[0]
-            if host:
-                by_domain[host] += 1
-        except IndexError:
+            if 16 <= int(ip.split('.')[1]) <= 31:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def resolve_ipv4(host):
+    ips = []
+    try:
+        import subprocess
+        for dns in ('1.1.1.1', '8.8.8.8'):
+            try:
+                out = subprocess.check_output(
+                    ['nslookup', '-type=A', host, dns],
+                    stderr=subprocess.DEVNULL, timeout=4,
+                ).decode('utf-8', errors='ignore')
+                for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
+                    ip = m.group(1)
+                    if is_valid_site_ip(ip) and ip not in ips:
+                        ips.append(ip)
+                for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
+                    ip = m.group(1)
+                    if is_valid_site_ip(ip) and ip not in ips:
+                        ips.append(ip)
+                if ips:
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    if not ips:
+        try:
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+            for _, _, _, _, addr in infos:
+                if is_valid_site_ip(addr[0]) and addr[0] not in ips:
+                    ips.append(addr[0])
+        except Exception:
+            pass
+    return ips
+
+
+# ═══════════════════════════════════════════════════════════════
+#  FIX REGIONE
+# ═══════════════════════════════════════════════════════════════
+def fix_url_region(url):
+    m = re.search(r'[?&]ark_r=([^&]+)', url)
+    if not m:
+        return url
+    region = m.group(1)
+    return re.sub(
+        r'^https?://[^.]+\.streamhostingcdn\.top',
+        f'https://{region}.streamhostingcdn.top',
+        url,
+    )
+
+
+# ═══════════════════════════════════════════════════════════════
+#  SCRAPER
+# ═══════════════════════════════════════════════════════════════
+async def do_login(context):
+    page = await context.new_page()
+    try:
+        await page.goto(f'{BASE}/login', wait_until='domcontentloaded', timeout=30000)
+        await page.wait_for_timeout(1200)
+
+        for sel in ['input[name="username"]', 'input[name="email"]', 'input[type="text"]']:
+            try:
+                await page.fill(sel, EMAIL, timeout=3000)
+                break
+            except Exception:
+                continue
+
+        for sel in ['input[name="password"]', 'input[type="password"]']:
+            try:
+                await page.fill(sel, PASSWORD, timeout=3000)
+                break
+            except Exception:
+                continue
+
+        clicked = False
+        for sel in ['button[type="submit"]', 'input[type="submit"]', 'button:has-text("Accedi")']:
+            try:
+                await page.click(sel, timeout=3000)
+                clicked = True
+                break
+            except Exception:
+                continue
+        if not clicked:
+            await page.keyboard.press('Enter')
+
+        await page.wait_for_timeout(2200)
+        cookies = await context.cookies()
+        names = [c['name'] for c in cookies]
+        return any('ark' in n or 'session' in n or 'token' in n for n in names)
+    finally:
+        await page.close()
+
+
+# ─────────────────────────────────────────────────────────────
+#  ESTRAZIONE SEZIONE ITALIA (data-gl-country="Italy")
+# ─────────────────────────────────────────────────────────────
+async def _collect_italy_items(page, label, max_matches):
+    """Estrae i match italiani usando gli attributi data-gl-* reali del sito."""
+    try:
+        await page.wait_for_load_state('networkidle', timeout=6000)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1500)
+
+    # Debug
+    total_sec = await page.locator('section.gl-cmp').count()
+    italy_sec = await page.locator('section.gl-cmp[data-gl-country="Italy"]').count()
+    print(f"  [DEBUG {label}] url={page.url} | sezioni={total_sec} | sezioni Italy={italy_sec}", flush=True)
+
+    items = await page.evaluate(
+        '''({ maxMatches }) => {
+            const out = [];
+            const seen = new Set();
+
+            document.querySelectorAll('section.gl-cmp[data-gl-country="Italy"]').forEach(sec => {
+                const league = sec.getAttribute('data-gl-league') || '';
+                const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
+
+                sec.querySelectorAll('a.gl-ev[href]').forEach(a => {
+                    const href = a.href || '';
+                    if (!href || seen.has(href)) return;
+                    if (out.length >= maxMatches) return;
+
+                    // Nome: "Casa - Ospiti"
+                    const teams = a.querySelectorAll('.gl-nm');
+                    let name = '';
+                    if (teams.length >= 2) {
+                        name = teams[0].textContent.trim() + ' - ' + teams[1].textContent.trim();
+                    } else {
+                        name = (a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+                    }
+
+                    // Aggiungi orario se disponibile
+                    const tEl = a.querySelector('.gl-t');
+                    const timeStr = tEl ? tEl.textContent.trim() : '';
+                    if (timeStr) name = `${name} (${timeStr})`;
+
+                    if (!name) name = href.split('/').pop() || href;
+
+                    seen.add(href);
+                    out.push({
+                        url: href,
+                        name: name,
+                        group: 'Partitecc Italia',
+                        league: league,
+                        sport: sport,
+                    });
+                });
+            });
+
+            return out;
+        }''',
+        {'maxMatches': max_matches},
+    )
+
+    print(f"  [DEBUG {label}] match italiani trovati: {len(items)}", flush=True)
+    return items
+
+
+async def get_channels(context):
+    """
+    Estrae i match italiani dalla sezione data-gl-country="Italy".
+    Prova home -> /leagues come fallback.
+    """
+    page = await context.new_page()
+    try:
+        # ── Tentativo 1: home ──
+        await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
+        try:
+            # Prova a cliccare il pill "Italia" (se presente) per attivare il filtro
+            pill = page.locator('button.gl-pill[data-gl-v="Italy"]').first
+            if await pill.count() > 0:
+                try:
+                    await pill.click(timeout=2000)
+                    await page.wait_for_timeout(1200)
+                    print("  [INFO] filtro 'Italia' cliccato", flush=True)
+                except Exception as e:
+                    print(f"  [WARN] click filtro Italia: {e}", flush=True)
+        except Exception:
             pass
 
-        if ev.get("type") == "request" and ev.get("resource_type"):
-            by_resource[ev["resource_type"]] += 1
-        elif ev.get("type") == "response" and ev.get("status") is not None:
-            by_status[str(ev["status"])] += 1
+        items = await _collect_italy_items(page, 'home', MAX_MATCHES)
+        if items:
+            return items
 
-    return {
-        "total_events": len(events),
-        "by_resource_type": dict(by_resource.most_common()),
-        "by_status_code": dict(by_status.most_common()),
-        "top_domains": dict(by_domain.most_common(25)),
-    }
+        # ── Tentativo 2: /leagues ──
+        print("  [INFO] nessun match in home, provo /leagues", flush=True)
+        await page.goto(f'{BASE}/leagues', wait_until='domcontentloaded', timeout=30000)
+        items = await _collect_italy_items(page, '/leagues', MAX_MATCHES)
+        return items
+    finally:
+        await page.close()
 
 
-def run_single_cycle(
-    page: Page,
-    target_url: str,
-    cycle_num: int,
-    nav_timeout_ms: int,
-    wait_after_load_ms: int,
-    max_events_stored: int,
-) -> Dict[str, Any]:
-    """Esegue un singolo ciclo completo di navigazione e raccolta diagnostica."""
-    start_ts = time.monotonic()
-    network_events: List[Dict[str, Any]] = []
-    console_events: List[Dict[str, Any]] = []
-    page_errors: List[str] = []
-    failed_requests: List[Dict[str, Any]] = []
+def is_valid_stream_url(u):
+    if not u:
+        return False
+    if '.m3u8' not in u and '.mpd' not in u:
+        return False
+    if 'token=' in u:
+        m = re.search(r'token=([^&]*)', u)
+        if not m or not m.group(1) or not m.group(1).strip():
+            return False
+    return True
+
+
+async def extract_one(context, ch, results, lock, progress):
+    name = ch['name']
+    url = ch['url']
+    group = ch.get('group', 'Partitecc')
+
+    page = await context.new_page()
+
+    captured = []
+    response_ok = []
 
     def on_request(req):
-        if len(network_events) < max_events_stored:
-            network_events.append({
-                "ts_utc": utc_now_iso(),
-                "type": "request",
-                "method": req.method,
-                "url": req.url,
-                "resource_type": req.resource_type,
-            })
+        try:
+            u = req.url
+            if is_valid_stream_url(u) and u not in captured:
+                captured.append(u)
+        except Exception:
+            pass
 
-    def on_response(res):
-        if len(network_events) < max_events_stored:
-            headers = res.headers
-            network_events.append({
-                "ts_utc": utc_now_iso(),
-                "type": "response",
-                "status": res.status,
-                "status_text": res.status_text,
-                "url": res.url,
-                "content_type": headers.get("content-type"),
-                "cache_control": headers.get("cache-control"),
-            })
+    def on_response(resp):
+        try:
+            u = resp.url
+            if is_valid_stream_url(u) and resp.status == 200 and u not in response_ok:
+                response_ok.append(u)
+        except Exception:
+            pass
 
-    def on_request_failed(req):
-        failure = req.failure
-        failed_requests.append({
-            "ts_utc": utc_now_iso(),
-            "method": req.method,
-            "url": req.url,
-            "resource_type": req.resource_type,
-            "error_text": failure.error_text if failure else None,
-        })
-
-    def on_console(msg):
-        console_events.append({
-            "ts_utc": utc_now_iso(),
-            "type": msg.type,
-            "text": msg.text[:500],
-            "location": msg.location,
-        })
-
-    def on_page_error(err):
-        page_errors.append(str(err))
-
-    page.on("request", on_request)
-    page.on("response", on_response)
-    page.on("requestfailed", on_request_failed)
-    page.on("console", on_console)
-    page.on("pageerror", on_page_error)
+    page.on('request', on_request)
+    page.on('response', on_response)
 
     try:
-        response = page.goto(target_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
-        if wait_after_load_ms > 0:
-            page.wait_for_timeout(wait_after_load_ms)
+        await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
 
-        dom_data = collect_dom_diagnostics(page)
-        elapsed_ms = int((time.monotonic() - start_ts) * 1000)
-
-        return {
-            "cycle": cycle_num,
-            "timestamp_utc": utc_now_iso(),
-            "duration_ms": elapsed_ms,
-            "status": "ok",
-            "initial_http_status": response.status if response else None,
-            "dom": dom_data,
-            "network_summary": summarize_network(network_events),
-            "counts": {
-                "network_events": len(network_events),
-                "failed_requests": len(failed_requests),
-                "console_events": len(console_events),
-                "page_errors": len(page_errors),
-            },
-            "failed_requests": failed_requests[:100],
-            "console_events": console_events[:100],
-            "page_errors": page_errors[:50],
-            "network_events": network_events,
-        }
-
-    finally:
-        page.remove_listener("request", on_request)
-        page.remove_listener("response", on_response)
-        page.remove_listener("requestfailed", on_request_failed)
-        page.remove_listener("console", on_console)
-        page.remove_listener("pageerror", on_page_error)
-
-
-def write_summary(summary_path: Path, metadata: Dict[str, Any], history: List[Dict[str, Any]]) -> None:
-    """Aggiorna un file JSON riassuntivo con l'andamento di tutti i cicli."""
-    ok_cycles = sum(1 for h in history if h.get("status") == "ok")
-    fail_cycles = sum(1 for h in history if h.get("status") != "ok")
-
-    payload = {
-        "metadata": metadata,
-        "totals": {
-            "cycles_executed": len(history),
-            "cycles_ok": ok_cycles,
-            "cycles_failed": fail_cycles,
-            "updated_utc": utc_now_iso(),
-        },
-        "cycles": history,
-    }
-    summary_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Runner di monitoraggio Playwright con cicli temporizzati e report JSON."
-    )
-    parser.add_argument(
-        "--url",
-        default=os.getenv("TARGET_URL", "https://example.com"),
-        help="URL di destinazione da analizzare (default: https://example.com).",
-    )
-    parser.add_argument(
-        "--duration",
-        type=int,
-        default=int(os.getenv("DURATION_SECONDS", "14400")),
-        help="Durata totale in secondi (default: 14400 = 4 ore).",
-    )
-    parser.add_argument(
-        "--interval",
-        type=int,
-        default=int(os.getenv("SLEEP_SECONDS", "60")),
-        help="Pausa in secondi tra un ciclo e il successivo (default: 60).",
-    )
-    parser.add_argument(
-        "--nav-timeout",
-        type=int,
-        default=30000,
-        help="Timeout navigazione in millisecondi (default: 30000).",
-    )
-    parser.add_argument(
-        "--wait-after-load",
-        type=int,
-        default=2000,
-        help="Attesa aggiuntiva dopo il caricamento iniziale in ms (default: 2000).",
-    )
-    parser.add_argument(
-        "--max-events",
-        type=int,
-        default=1000,
-        help="Numero massimo di eventi di rete salvati per singolo ciclo (default: 1000).",
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=Path(os.getenv("OUT_DIR", "output_monitor")),
-        help="Directory di output per report e log (default: output_monitor).",
-    )
-    parser.add_argument(
-        "--headless",
-        action="store_true",
-        default=True,
-        help="Avvia il browser in modalità headless (default: True).",
-    )
-    parser.add_argument(
-        "--no-headless",
-        dest="headless",
-        action="store_false",
-        help="Mostra la finestra del browser (utile in debug locale).",
-    )
-    return parser.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    run_dir = args.out_dir / f"run_{run_id}"
-    cycles_dir = run_dir / "cycles"
-    cycles_dir.mkdir(parents=True, exist_ok=True)
-
-    setup_logging(run_dir / "runner.log")
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
-
-    start_epoch = time.time()
-    end_epoch = start_epoch + max(0, args.duration)
-    summary_path = run_dir / "summary.json"
-
-    metadata = {
-        "run_id": run_id,
-        "target_url": args.url,
-        "started_utc": utc_now_iso(),
-        "duration_seconds": args.duration,
-        "interval_seconds": args.interval,
-        "headless": args.headless,
-    }
-
-    logging.info("Avvio run=%s | target=%s | durata=%ss | intervallo=%ss", run_id, args.url, args.duration, args.interval)
-    history: List[Dict[str, Any]] = []
-    cycle = 0
-
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=args.headless)
-            context = browser.new_context(
-                viewport={"width": 1280, "height": 720},
-                ignore_https_errors=False,
-            )
-            page = context.new_page()
-
+        for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
             try:
-                while not STOP_REQUESTED and time.time() < end_epoch:
-                    cycle += 1
-                    logging.info("Ciclo %d avviato", cycle)
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=1000)
+                    break
+            except Exception:
+                continue
 
-                    try:
-                        report = run_single_cycle(
-                            page=page,
-                            target_url=args.url,
-                            cycle_num=cycle,
-                            nav_timeout_ms=args.nav_timeout,
-                            wait_after_load_ms=args.wait_after_load,
-                            max_events_stored=args.max_events,
-                        )
-                        cycle_file = cycles_dir / f"cycle_{cycle:04d}.json"
-                        cycle_file.write_text(
-                            json.dumps(report, indent=2, ensure_ascii=False),
-                            encoding="utf-8",
-                        )
-                        history.append({
-                            "cycle": cycle,
-                            "timestamp_utc": report["timestamp_utc"],
-                            "duration_ms": report["duration_ms"],
-                            "status": "ok",
-                            "http_status": report["initial_http_status"],
-                            "network_events": report["counts"]["network_events"],
-                            "failed_requests": report["counts"]["failed_requests"],
-                            "page_errors": report["counts"]["page_errors"],
-                            "file": str(cycle_file.relative_to(run_dir)),
-                        })
-                        logging.info(
-                            "Ciclo %d completato in %dms (HTTP %s, eventi=%d, errori_rete=%d)",
-                            cycle,
-                            report["duration_ms"],
-                            report["initial_http_status"],
-                            report["counts"]["network_events"],
-                            report["counts"]["failed_requests"],
-                        )
+        waited_ms = 0
+        while waited_ms < WAIT_SEC * 1000:
+            if response_ok:
+                break
+            if captured:
+                await page.wait_for_timeout(500)
+                break
+            await page.wait_for_timeout(250)
+            waited_ms += 250
 
-                    except (PlaywrightError, TimeoutError, Exception) as exc:
-                        logging.warning("Ciclo %d fallito (%s: %s), continuo...", cycle, type(exc).__name__, exc)
-                        history.append({
-                            "cycle": cycle,
-                            "timestamp_utc": utc_now_iso(),
-                            "status": "error",
-                            "error_type": type(exc).__name__,
-                            "error_message": str(exc)[:500],
-                        })
+        chosen = response_ok[0] if response_ok else (captured[0] if captured else None)
 
-                    write_summary(summary_path, metadata, history)
+        if chosen:
+            fixed = fix_url_region(chosen)
+            async with lock:
+                results.append((name, fixed, group))
+                progress['ok'] += 1
+                n = progress['ok'] + progress['ko']
+            print(f"  OK  [{n:02d}/{progress['total']}] {name}", flush=True)
+        else:
+            async with lock:
+                progress['ko'] += 1
+                n = progress['ok'] + progress['ko']
+            print(f"  XX  [{n:02d}/{progress['total']}] {name}", flush=True)
 
-                    if STOP_REQUESTED:
-                        break
-
-                    remaining = end_epoch - time.time()
-                    if remaining <= 0:
-                        break
-
-                    sleep_for = min(args.interval, remaining)
-                    slept = 0.0
-                    while not STOP_REQUESTED and slept < sleep_for:
-                        step = min(1.0, sleep_for - slept)
-                        time.sleep(step)
-                        slept += step
-
-            finally:
-                logging.info("Chiusura contesto e browser Playwright...")
-                try:
-                    context.close()
-                    browser.close()
-                except Exception as close_exc:
-                    logging.debug("Errore durante la chiusura del browser: %s", close_exc)
-
+    except Exception as e:
+        async with lock:
+            progress['ko'] += 1
+            n = progress['ok'] + progress['ko']
+        print(f"  !!  [{n:02d}/{progress['total']}] {name} ({type(e).__name__})", flush=True)
     finally:
-        write_summary(summary_path, metadata, history)
-        logging.info("Run terminata. Riepilogo salvato in %s", summary_path)
+        try:
+            await page.close()
+        except Exception:
+            pass
 
-    return 0
+
+async def extract_with_timeout(context, ch, results, lock, progress):
+    try:
+        await asyncio.wait_for(
+            extract_one(context, ch, results, lock, progress),
+            timeout=HARD_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        async with lock:
+            progress['ko'] += 1
+            n = progress['ok'] + progress['ko']
+        print(f"  T!  [{n:02d}/{progress['total']}] {ch['name']} (timeout)", flush=True)
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+async def run_scraper(resolved_ips):
+    results = []
+    lock = asyncio.Lock()
+    progress = {'ok': 0, 'ko': 0, 'total': 0}
+
+    async with async_playwright() as p:
+        host_rules = ','.join(f'MAP {HOST} {ip}' for ip in resolved_ips)
+        launch_args = [
+            '--disable-ipv6',
+            '--disable-features=UseDnsHttpsSvcb',
+            f'--host-resolver-rules={host_rules}',
+        ]
+
+        browser = await p.chromium.launch(headless=HEADLESS, args=launch_args)
+        context = await browser.new_context(
+            user_agent=UA,
+            viewport={'width': 1280, 'height': 720},
+            ignore_https_errors=True,
+        )
+
+        ok = await do_login(context)
+        print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
+
+        items = await get_channels(context)
+        print(f"Elementi italiani selezionati: {len(items)}", flush=True)
+
+        progress['total'] = len(items)
+
+        if not items:
+            print("Nessun elemento da elaborare.", flush=True)
+            await browser.close()
+            return []
+
+        sem = asyncio.Semaphore(PARALLEL)
+
+        async def worker(ch):
+            async with sem:
+                await extract_with_timeout(context, ch, results, lock, progress)
+                if DELAY_SEC > 0:
+                    await asyncio.sleep(DELAY_SEC)
+
+        await asyncio.gather(*[worker(ch) for ch in items])
+        await browser.close()
+
+    return results
+
+
+# ═══════════════════════════════════════════════════════════════
+#  SALVATAGGIO M3U
+# ═══════════════════════════════════════════════════════════════
+def save_m3u(results, path):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('#EXTM3U\n')
+        for name, url, group in results:
+            f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
+            f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
+            f.write(f'{url}\n')
+
+
+def file_hash(path):
+    if not os.path.exists(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(8192), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ═══════════════════════════════════════════════════════════════
+#  GOOGLE DRIVE
+# ═══════════════════════════════════════════════════════════════
+def get_drive_service():
+    creds = None
+    if os.path.exists(TOKEN_FILE):
+        creds = Credentials.from_authorized_user_file(TOKEN_FILE)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            with open(TOKEN_FILE, 'w') as f:
+                f.write(creds.to_json())
+    return build('drive', 'v3', credentials=creds)
+
+
+def drive_file_hash(service, file_id):
+    try:
+        request = service.files().get_media(fileId=file_id)
+        content = request.execute()
+        return hashlib.sha256(content).hexdigest()
+    except Exception as e:
+        print(f"  (impossibile leggere da Drive: {e})", flush=True)
+        return None
+
+
+def upload_to_drive(service, file_id, local_path):
+    media = MediaFileUpload(local_path, mimetype='audio/x-mpegurl', resumable=False)
+    service.files().update(fileId=file_id, media_body=media).execute()
+
+
+# ═══════════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════════
+async def main():
+    print("=" * 50, flush=True)
+    print(f" Partite.cc scraper - ITALY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print("=" * 50, flush=True)
+
+    resolved_ips = resolve_ipv4(HOST)
+    print(f"IP risolti: {resolved_ips}", flush=True)
+
+    if not resolved_ips:
+        print("Nessun IP IPv4 valido trovato.", flush=True)
+        return
+
+    # ── 1. Scraper ──
+    results = await run_scraper(resolved_ips)
+
+    if not results:
+        print("Nessun risultato. Stop.", flush=True)
+        return
+
+    # ── 2. Salva M3U locale ──
+    save_m3u(results, OUTPUT_FILE)
+    local_hash = file_hash(OUTPUT_FILE)
+    print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
+    print(f"Hash locale:  {local_hash[:16]}...", flush=True)
+
+    # ── 3. Confronta con Drive ──
+    print("\nControllo se il file su Drive e' cambiato...", flush=True)
+    service = get_drive_service()
+    remote_hash = drive_file_hash(service, DRIVE_FILE_ID)
+
+    if remote_hash and remote_hash == local_hash:
+        print("Contenuto IDENTICO. Nessun upload necessario.", flush=True)
+        return
+
+    print("Contenuto DIVERSO (o file assente). Carico su Drive...", flush=True)
+
+    # ── 4. Upload ──
+    upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
+    print("Upload completato!", flush=True)
+
+
+if __name__ == '__main__':
+    try:
+        asyncio.run(main())
+    except Exception:
+        print("\nERRORE FATALE:\n", flush=True)
+        print(traceback.format_exc(), flush=True)
