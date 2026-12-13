@@ -24,10 +24,10 @@ TOKEN_FILE = 'token.json'
 LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
 MAX_LIVE_MATCHES = None      # None = prende tutti i LIVE trovati (una volta ciascuno)
 
-PARALLEL = 6
-WAIT_SEC = 18
-HARD_TIMEOUT = 30
-DELAY_SEC = 0.2
+PARALLEL = 5
+WAIT_SEC = 28
+HARD_TIMEOUT = 42
+DELAY_SEC = 0.25
 PAGE_TIMEOUT = 25000
 HEADLESS = True
 
@@ -274,6 +274,20 @@ def is_valid_stream_url(u):
 # ═══════════════════════════════════════════════════════════════
 #  ESTRAZIONE STREAM
 # ═══════════════════════════════════════════════════════════════
+async def click_play_anywhere(page):
+    targets = [page] + [fr for fr in page.frames if fr != page.main_frame]
+    for tgt in targets:
+        for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
+            try:
+                loc = tgt.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=900)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
     url = ch['url']
@@ -304,15 +318,7 @@ async def extract_one(context, ch, results, lock, progress):
 
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
-
-        for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() > 0:
-                    await loc.click(timeout=1000)
-                    break
-            except Exception:
-                continue
+        await click_play_anywhere(page)
 
         waited_ms = 0
         while waited_ms < WAIT_SEC * 1000:
@@ -321,6 +327,8 @@ async def extract_one(context, ch, results, lock, progress):
             if captured:
                 await page.wait_for_timeout(800)
                 break
+            if waited_ms in (2500, 6000, 10000, 15000):
+                await click_play_anywhere(page)
             await page.wait_for_timeout(250)
             waited_ms += 250
 
@@ -344,7 +352,7 @@ async def extract_one(context, ch, results, lock, progress):
             async with lock:
                 progress['ko'] += 1
                 n = progress['ok'] + progress['ko']
-            print(f"  XX  [{n:02d}/{progress['total']}] {name}", flush=True)
+            print(f"  XX  [{n:02d}/{progress['total']}] {name} -> {url}", flush=True)
 
     except Exception as e:
         async with lock:
