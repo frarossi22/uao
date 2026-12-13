@@ -24,7 +24,7 @@ OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-MAX_LIVE_MATCHES = 12      # quanti match LIVE prendere al massimo
+MAX_LIVE_MATCHES = None    # None = tutti i match LIVE della pagina
 
 PARALLEL = 6
 WAIT_SEC = 15
@@ -158,9 +158,9 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE MATCH LIVE DA LIVE_URL
+#  ESTRAZIONE DI TUTTI I MATCH LIVE DA LIVE_URL
 # ═══════════════════════════════════════════════════════════════
-async def _collect_live_items(page, label, max_matches):
+async def _collect_live_items(page, label, max_matches=None):
     try:
         await page.wait_for_load_state('networkidle', timeout=6000)
     except Exception:
@@ -168,27 +168,23 @@ async def _collect_live_items(page, label, max_matches):
     await page.wait_for_timeout(2000)
 
     total_sec = await page.locator('section.gl-cmp').count()
-    italy_sec = await page.locator('section.gl-cmp[data-gl-country="Italy"]').count()
-    live_count = await page.locator('section.gl-cmp[data-gl-country="Italy"] a.gl-ev.gl-live').count()
     live_all = await page.locator('a.gl-ev.gl-live').count()
-    print(
-        f"  [DEBUG {label}] sezioni={total_sec} | Italy={italy_sec} | LIVE_Italy={live_count} | LIVE_all={live_all}",
-        flush=True,
-    )
+    print(f"  [DEBUG {label}] sezioni={total_sec} | LIVE_all={live_all}", flush=True)
 
     items = await page.evaluate(
         '''({ maxMatches }) => {
             const out = [];
             const seen = new Set();
 
-            document.querySelectorAll('section.gl-cmp[data-gl-country="Italy"]').forEach(sec => {
+            document.querySelectorAll('section.gl-cmp').forEach(sec => {
+                if (maxMatches !== null && out.length >= maxMatches) return;
                 const league = sec.getAttribute('data-gl-league') || '';
                 const sport = sec.getAttribute('data-gl-sport') || 'Football';
 
                 sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
                     const href = a.href || '';
                     if (!href || seen.has(href)) return;
-                    if (out.length >= maxMatches) return;
+                    if (maxMatches !== null && out.length >= maxMatches) return;
 
                     const teams = a.querySelectorAll('.gl-nm');
                     let name = '';
