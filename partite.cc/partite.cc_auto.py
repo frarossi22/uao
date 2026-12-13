@@ -22,7 +22,7 @@ DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
 LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
-MAX_LIVE_MATCHES = None      # None = prende tutti i LIVE trovati (una volta ciascuno)
+MAX_LIVE_MATCHES = None      # None = prende tutte quelle live di oggi
 
 PARALLEL = 6
 WAIT_SEC = 18
@@ -163,10 +163,15 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE SOLO CANALI/EVENTI EFFETTIVAMENTE LIVE (UNA VOLTA)
+#  ESTRAZIONE TUTTE LE PARTITE LIVE DI OGGI DA LIVE_URL
 # ═══════════════════════════════════════════════════════════════
 async def get_live_channels(context):
     page = await context.new_page()
+    now = datetime.now()
+    today_ddmm = now.strftime('%d.%m')
+    today_slash = now.strftime('%d/%m')
+    today_iso = now.strftime('%Y-%m-%d')
+
     try:
         await page.goto(LIVE_URL, wait_until='domcontentloaded', timeout=30000)
         try:
@@ -177,18 +182,46 @@ async def get_live_channels(context):
 
         total_sec = await page.locator('section.gl-cmp').count()
         live_count = await page.locator('a.gl-ev.gl-live').count()
-        print(f"  [DEBUG football] sezioni={total_sec} | LIVE={live_count}", flush=True)
+        all_ev_count = await page.locator('a.gl-ev[href]').count()
+        print(
+            f"  [DEBUG football] sezioni={total_sec} | LIVE={live_count} | gl_ev={all_ev_count}",
+            flush=True,
+        )
 
         items = await page.evaluate(
-            '''({ maxMatches, baseUrl }) => {
+            '''({ maxMatches, baseUrl, todayDdMm, todaySlash, todayIso }) => {
                 const out = [];
                 const seenUrls = new Set();
                 const seenNames = new Set();
 
                 const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
 
-                const isActuallyLive = (el, text) => {
+                const hasOtherDayDate = (el, text) => {
+                    const t = (text || '').replace(/\\s+/g, ' ').trim();
+                    const attrDate = (el && (el.getAttribute('data-date') || el.getAttribute('data-gl-date') || '')) || '';
+                    if (attrDate && !attrDate.startsWith(todayIso)) {
+                        return true;
+                    }
+
+                    const datesDot = [...t.matchAll(/\\b(\\d{2}\\.\\d{2})\\b/g)].map(m => m[1]);
+                    const datesSlash = [...t.matchAll(/\\b(\\d{2}\\/\\d{2})\\b/g)].map(m => m[1]);
+                    const datesIso = [...t.matchAll(/\\b(\\d{4}-\\d{2}-\\d{2})\\b/g)].map(m => m[1]);
+
+                    if (datesDot.some(d => d !== todayDdMm)) return true;
+                    if (datesSlash.some(d => d !== todaySlash)) return true;
+                    if (datesIso.some(d => d !== todayIso)) return true;
+
+                    if (/\\b(LUN|MAR|MER|GIO|VEN|SAB|DOM|MON|TUE|WED|THU|FRI|SAT|SUN)\\b/i.test(t)) {
+                        const hasToday = t.includes(todayDdMm) || t.includes(todaySlash) || t.includes(todayIso);
+                        if (!hasToday) return true;
+                    }
+                    return false;
+                };
+
+                const isLiveOrTodayMatch = (el, text) => {
                     if (!el) return false;
+                    if (hasOtherDayDate(el, text)) return false;
+
                     if (el.classList && (el.classList.contains('gl-live') || el.classList.contains('live'))) {
                         return true;
                     }
@@ -196,14 +229,13 @@ async def get_live_channels(context):
                         return true;
                     }
                     const t = (text || '').replace(/\\s+/g, ' ').trim();
-                    // Esclude esplicitamente date/giorni futuri o passati
-                    if (/\\b(\\d{2}\\.\\d{2}|\\d{2}\\/\\d{2}|\\d{4}-\\d{2}-\\d{2})\\b/.test(t)) {
-                        return false;
+                    if (/\\bLIVE\\b/i.test(t)) return true;
+
+                    // Se l'evento è in una sezione di oggi senza altra data, includilo per non perdere match live senza badge
+                    if (el.matches && el.matches('a.gl-ev[href]')) {
+                        return true;
                     }
-                    if (/\\b(LUN|MAR|MER|GIO|VEN|SAB|DOM|MON|TUE|WED|THU|FRI|SAT|SUN)\\b/i.test(t)) {
-                        return false;
-                    }
-                    return /\\bLIVE\\b/i.test(t);
+                    return false;
                 };
 
                 const addItem = (href, name, group, league, sport) => {
@@ -228,30 +260,38 @@ async def get_live_channels(context):
                     });
                 };
 
-                // 1. Tutti gli eventi gl-live nelle sezioni
+                // 1. Priorità a tutti gli eventi live / di oggi nelle sezioni
                 document.querySelectorAll('section.gl-cmp').forEach(sec => {
+                    const secText = sec.textContent || '';
+                    if (hasOtherDayDate(sec, secText)) return;
+
                     const league = sec.getAttribute('data-gl-league') || '';
                     const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
                     const grp    = league ? `Partitecc LIVE - ${league}` : 'Partitecc LIVE';
 
-                    sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
+                    sec.querySelectorAll('a.gl-ev[href]').forEach(a => {
+                        const fullText = a.textContent || '';
+                        if (!isLiveOrTodayMatch(a, fullText)) return;
+
                         const teams = a.querySelectorAll('.gl-nm');
                         let name = '';
                         if (teams.length >= 2) {
                             name = teams[0].textContent.trim() + ' - ' + teams[1].textContent.trim();
                         } else {
-                            name = (a.textContent || '').replace(/\\bLIVE\\b/gi, '').trim();
+                            name = fullText.replace(/\\bLIVE\\b/gi, '').trim();
                         }
                         addItem(a.href, name, grp, league, sport);
                     });
                 });
 
-                // 2. Eventuali altri link/elementi marcati LIVE
+                // 2. Eventuali altri link LIVE o player embed di oggi
                 document.querySelectorAll('a[href]').forEach(a => {
                     if (maxMatches !== null && out.length >= maxMatches) return;
                     const txt = (a.textContent || '').replace(/\\s+/g, ' ').trim();
                     const href = a.getAttribute('href') || '';
-                    if (isActuallyLive(a, txt)) {
+                    const isLiveBadge = /\\bLIVE\\b/i.test(txt) || a.classList.contains('gl-live') || a.classList.contains('live');
+                    const isEmbed = href.includes('/__p/embed/player');
+                    if ((isLiveBadge || isEmbed) && !hasOtherDayDate(a, txt)) {
                         const clean = txt.replace(/\\bLIVE\\b/gi, '').trim() || href;
                         addItem(href, clean, 'Partitecc LIVE', '', 'Football');
                     }
@@ -262,10 +302,13 @@ async def get_live_channels(context):
             {
                 'maxMatches': MAX_LIVE_MATCHES,
                 'baseUrl': BASE,
+                'todayDdMm': today_ddmm,
+                'todaySlash': today_slash,
+                'todayIso': today_iso,
             },
         )
 
-        print(f"  [DEBUG football] canali/eventi LIVE unici trovati: {len(items)}", flush=True)
+        print(f"  [DEBUG football] partite/canali LIVE di oggi trovati: {len(items)}", flush=True)
         for it in items:
             print(f"      - [{it['league']}] {it['name']}", flush=True)
         return items
@@ -417,11 +460,11 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_live_channels(context)
-        print(f"Canali/eventi LIVE unici selezionati: {len(items)}", flush=True)
+        print(f"Partite/canali LIVE di oggi selezionati: {len(items)}", flush=True)
         progress['total'] = len(items)
 
         if not items:
-            print("Nessun canale/evento LIVE trovato.", flush=True)
+            print("Nessuna partita/canale LIVE di oggi trovato.", flush=True)
             await browser.close()
             return []
 
