@@ -3,13 +3,15 @@ import hashlib
 import os
 import re
 import socket
+import subprocess
 import traceback
 from datetime import datetime
-from playwright.async_api import async_playwright
-from google.oauth2.credentials import Credentials
+
 from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from playwright.async_api import async_playwright
 
 # ═══════════════════════════════════════════════════════════════
 #  CONFIGURAZIONE
@@ -17,7 +19,8 @@ from googleapiclient.http import MediaFileUpload
 EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
-OUTPUT_FILE = 'partite.cc_live_italy.m3u'
+LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
+OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
@@ -47,8 +50,9 @@ BASE = f'https://{HOST}'
 DNS_BLACKLIST = {
     '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
     '9.9.9.9', '208.67.222.222', '208.67.220.220',
-    '127.0.0.1', '0.0.0.0'
+    '127.0.0.1', '0.0.0.0',
 }
+
 
 def is_valid_site_ip(ip):
     if ip in DNS_BLACKLIST:
@@ -65,30 +69,28 @@ def is_valid_site_ip(ip):
             pass
     return True
 
+
 def resolve_ipv4(host):
     ips = []
-    try:
-        import subprocess
-        for dns in ('1.1.1.1', '8.8.8.8'):
-            try:
-                out = subprocess.check_output(
-                    ['nslookup', '-type=A', host, dns],
-                    stderr=subprocess.DEVNULL, timeout=4,
-                ).decode('utf-8', errors='ignore')
-                for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
-                    ip = m.group(1)
-                    if is_valid_site_ip(ip) and ip not in ips:
-                        ips.append(ip)
-                for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
-                    ip = m.group(1)
-                    if is_valid_site_ip(ip) and ip not in ips:
-                        ips.append(ip)
-                if ips:
-                    break
-            except Exception:
-                continue
-    except Exception:
-        pass
+    for dns in ('1.1.1.1', '8.8.8.8'):
+        try:
+            out = subprocess.check_output(
+                ['nslookup', '-type=A', host, dns],
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            ).decode('utf-8', errors='ignore')
+            for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
+                ip = m.group(1)
+                if is_valid_site_ip(ip) and ip not in ips:
+                    ips.append(ip)
+            for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
+                ip = m.group(1)
+                if is_valid_site_ip(ip) and ip not in ips:
+                    ips.append(ip)
+            if ips:
+                break
+        except Exception:
+            continue
 
     if not ips:
         try:
@@ -156,10 +158,9 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE SOLO MATCH LIVE ITALIANI
+#  ESTRAZIONE MATCH LIVE DA LIVE_URL
 # ═══════════════════════════════════════════════════════════════
-async def _collect_live_italy_items(page, label, max_matches):
-    """Estrae SOLO i match italiani attualmente LIVE (classe gl-live)."""
+async def _collect_live_items(page, label, max_matches):
     try:
         await page.wait_for_load_state('networkidle', timeout=6000)
     except Exception:
@@ -169,7 +170,11 @@ async def _collect_live_italy_items(page, label, max_matches):
     total_sec = await page.locator('section.gl-cmp').count()
     italy_sec = await page.locator('section.gl-cmp[data-gl-country="Italy"]').count()
     live_count = await page.locator('section.gl-cmp[data-gl-country="Italy"] a.gl-ev.gl-live').count()
-    print(f"  [DEBUG {label}] sezioni={total_sec} | Italy={italy_sec} | LIVE={live_count}", flush=True)
+    live_all = await page.locator('a.gl-ev.gl-live').count()
+    print(
+        f"  [DEBUG {label}] sezioni={total_sec} | Italy={italy_sec} | LIVE_Italy={live_count} | LIVE_all={live_all}",
+        flush=True,
+    )
 
     items = await page.evaluate(
         '''({ maxMatches }) => {
@@ -178,9 +183,8 @@ async def _collect_live_italy_items(page, label, max_matches):
 
             document.querySelectorAll('section.gl-cmp[data-gl-country="Italy"]').forEach(sec => {
                 const league = sec.getAttribute('data-gl-league') || '';
-                const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
+                const sport = sec.getAttribute('data-gl-sport') || 'Football';
 
-                // SOLO match con classe gl-live
                 sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
                     const href = a.href || '';
                     if (!href || seen.has(href)) return;
@@ -212,19 +216,17 @@ async def _collect_live_italy_items(page, label, max_matches):
         {'maxMatches': max_matches},
     )
 
-    print(f"  [DEBUG {label}] match LIVE italiani trovati: {len(items)}", flush=True)
+    print(f"  [DEBUG {label}] match LIVE trovati: {len(items)}", flush=True)
     for it in items:
         print(f"      - [{it['league']}] {it['name']}", flush=True)
     return items
 
 
 async def get_live_channels(context):
-    """Estrae solo i match LIVE italiani dalla home."""
     page = await context.new_page()
     try:
-        await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
-        items = await _collect_live_italy_items(page, 'home', MAX_LIVE_MATCHES)
-        return items
+        await page.goto(LIVE_URL, wait_until='domcontentloaded', timeout=30000)
+        return await _collect_live_items(page, 'live-sports', MAX_LIVE_MATCHES)
     finally:
         await page.close()
 
@@ -337,7 +339,7 @@ async def extract_with_timeout(context, ch, results, lock, progress):
     try:
         await asyncio.wait_for(
             extract_one(context, ch, results, lock, progress),
-            timeout=HARD_TIMEOUT
+            timeout=HARD_TIMEOUT,
         )
     except asyncio.TimeoutError:
         async with lock:
@@ -373,7 +375,7 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_live_channels(context)
-        print(f"Match LIVE italiani selezionati: {len(items)}", flush=True)
+        print(f"Match LIVE selezionati: {len(items)}", flush=True)
         progress['total'] = len(items)
 
         if not items:
