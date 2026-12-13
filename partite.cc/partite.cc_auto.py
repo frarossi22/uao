@@ -3,8 +3,10 @@ import hashlib
 import os
 import re
 import socket
+import subprocess
 import traceback
 from datetime import datetime
+from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -17,13 +19,14 @@ from googleapiclient.http import MediaFileUpload
 EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
-OUTPUT_FILE = 'partite.cc_italy.m3u'
+OUTPUT_FILE = 'partite.cc_all_countries.m3u'
 
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-MAX_CHANNELS = 12
-MAX_MATCHES = 19
+# Imposta un numero per limitare oppure None per prendere tutto ciò che trova
+MAX_CHANNELS = 100
+MAX_MATCHES = 150
 
 PARALLEL = 6
 WAIT_SEC = 10
@@ -71,28 +74,24 @@ def is_valid_site_ip(ip):
 
 def resolve_ipv4(host):
     ips = []
-    try:
-        import subprocess
-        for dns in ('1.1.1.1', '8.8.8.8'):
-            try:
-                out = subprocess.check_output(
-                    ['nslookup', '-type=A', host, dns],
-                    stderr=subprocess.DEVNULL, timeout=4,
-                ).decode('utf-8', errors='ignore')
-                for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
-                    ip = m.group(1)
-                    if is_valid_site_ip(ip) and ip not in ips:
-                        ips.append(ip)
-                for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
-                    ip = m.group(1)
-                    if is_valid_site_ip(ip) and ip not in ips:
-                        ips.append(ip)
-                if ips:
-                    break
-            except Exception:
-                continue
-    except Exception:
-        pass
+    for dns in ('1.1.1.1', '8.8.8.8'):
+        try:
+            out = subprocess.check_output(
+                ['nslookup', '-type=A', host, dns],
+                stderr=subprocess.DEVNULL, timeout=4,
+            ).decode('utf-8', errors='ignore')
+            for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
+                ip = m.group(1)
+                if is_valid_site_ip(ip) and ip not in ips:
+                    ips.append(ip)
+            for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
+                ip = m.group(1)
+                if is_valid_site_ip(ip) and ip not in ips:
+                    ips.append(ip)
+            if ips:
+                break
+        except Exception:
+            continue
 
     if not ips:
         try:
@@ -112,7 +111,9 @@ def fix_url_region(url):
     m = re.search(r'[?&]ark_r=([^&]+)', url)
     if not m:
         return url
-    region = m.group(1)
+    region = m.group(1).strip()
+    if not region:
+        return url
     return re.sub(
         r'^https?://[^.]+\.streamhostingcdn\.top',
         f'https://{region}.streamhostingcdn.top',
@@ -144,7 +145,7 @@ async def do_login(context):
                 continue
 
         clicked = False
-        for sel in ['button[type="submit"]', 'input[type="submit"]', 'button:has-text("Accedi")']:
+        for sel in ['button[type="submit"]', 'input[type="submit"]', 'button:has-text("Accedi")', 'button:has-text("Login")']:
             try:
                 await page.click(sel, timeout=3000)
                 clicked = True
@@ -178,6 +179,33 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
             const tvChannels = [];
             const matchItems = [];
 
+            const countryRules = [
+                { name: 'Italia', re: /(?:^|[\\s/_-])(ita|italia|sky\\s*go|sky\\s*sport|dazn\\s*ita|rai|mediaset|sportitalia)(?:$|[\\s/_-])/i },
+                { name: 'Spagna', re: /(?:^|[\\s/_-])(esp|spain|espana|españa|movistar|laliga)(?:$|[\\s/_-])/i },
+                { name: 'Regno Unito', re: /(?:^|[\\s/_-])(uk|gb|gbr|england|scotland|wales|sky\\s*sports|tnt\\s*sports|premier\\s*sports)(?:$|[\\s/_-])/i },
+                { name: 'Germania', re: /(?:^|[\\s/_-])(ger|deu|germany|deutschland|bundesliga|magenta\\s*sport)(?:$|[\\s/_-])/i },
+                { name: 'Francia', re: /(?:^|[\\s/_-])(fra|france|ligue\\s*1|canal\\+\\s*fr)(?:$|[\\s/_-])/i },
+                { name: 'Portogallo', re: /(?:^|[\\s/_-])(por|portugal|sport\\s*tv|liga\\s*portugal)(?:$|[\\s/_-])/i },
+                { name: 'Paesi Bassi', re: /(?:^|[\\s/_-])(ned|nld|netherlands|holland|ziggo|eredivisie)(?:$|[\\s/_-])/i },
+                { name: 'Grecia', re: /(?:^|[\\s/_-])(gre|ell|greece|cosmote|novasports)(?:$|[\\s/_-])/i },
+                { name: 'Turchia', re: /(?:^|[\\s/_-])(tur|turkey|turchia|bein\\s*sports\\s*tr|s\\s*sport|tivibu)(?:$|[\\s/_-])/i },
+                { name: 'Polonia', re: /(?:^|[\\s/_-])(pol|poland|polonia|polsat|ekstraklasa)(?:$|[\\s/_-])/i },
+                { name: 'Repubblica Ceca', re: /(?:^|[\\s/_-])(cze|czech|oneplay|o2\\s*tv)(?:$|[\\s/_-])/i },
+                { name: 'Belgio', re: /(?:^|[\\s/_-])(bel|belgium|belgio|eleven\\s*sports|dazn\\s*be)(?:$|[\\s/_-])/i },
+                { name: 'Svizzera', re: /(?:^|[\\s/_-])(sui|che|switzerland|svizzera|blue\\s*sport)(?:$|[\\s/_-])/i },
+                { name: 'USA / Canada', re: /(?:^|[\\s/_-])(usa|us|canada|espn|fox\\s*sports|cbs\\s*sports|nbc|tsn)(?:$|[\\s/_-])/i },
+                { name: 'Brasile / LatAm', re: /(?:^|[\\s/_-])(bra|brazil|brasile|premiere|globo|espn\\s*br|star\\+)(?:$|[\\s/_-])/i },
+                { name: 'Medio Oriente', re: /(?:^|[\\s/_-])(arab|uae|saudi|qatar|ssc|bein\\s*connect)(?:$|[\\s/_-])/i },
+            ];
+
+            const detectCountry = (text) => {
+                const normalized = (text || '').replace(/[-_]+/g, ' ');
+                for (const rule of countryRules) {
+                    if (rule.re.test(normalized)) return rule.name;
+                }
+                return 'Internazionale';
+            };
+
             const cleanName = (el, href) => {
                 const raw = (
                     el.getAttribute('title') ||
@@ -186,40 +214,56 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
                     ''
                 ).replace(/\\s+/g, ' ').trim();
                 if (raw && raw.length < 140) return raw;
-                const slug = href.split('/').filter(Boolean).pop() || href;
-                return slug.replace(/-/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
+                try {
+                    const pathname = new URL(href).pathname;
+                    const slug = pathname.split('/').filter(Boolean).pop() || href;
+                    return slug.replace(/[-_]+/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
+                } catch {
+                    return href;
+                }
             };
 
-            const hasItalianMarker = (str) => {
-                return /(?:^|[-_\\s/])(ita|italia|sky\\s*go|dazn|rai|mediaset)(?:[-_\\s/?#]|$)/i.test(str || '');
+            const isSkippableHref = (href) => {
+                if (!href) return true;
+                if (href.startsWith('javascript:') || href.startsWith('#') || href.startsWith('mailto:')) return true;
+                if (/\\/(login|register|signup|logout|account|privacy|terms|contact|faq)(\\/|$|\\?)/i.test(href)) return true;
+                return false;
             };
 
             document.querySelectorAll('a[href]').forEach(a => {
                 const href = a.href || '';
-                if (!href || href.startsWith('javascript:') || href.startsWith('#')) return;
-                if (seen.has(href)) return;
+                if (isSkippableHref(href) || seen.has(href)) return;
 
                 const metaText = [
                     a.getAttribute('title') || '',
                     a.getAttribute('aria-label') || '',
                     a.getAttribute('data-lang') || '',
                     a.getAttribute('data-country') || '',
+                    a.closest('[data-country]')?.getAttribute('data-country') || '',
                     a.textContent || ''
                 ].join(' ');
 
-                const isTvPath = /\\/(tv-calcio-live|channels?|canali)\\b/i.test(href);
-                if (isTvPath && hasItalianMarker(href + ' ' + metaText)) {
-                    if (tvChannels.length < maxChannels) {
-                        seen.add(href);
-                        tvChannels.push({ url: href, name: cleanName(a, href), group: 'Partitecc TV' });
-                    }
-                    return;
-                }
+                const country = detectCountry(href + ' ' + metaText);
+                const isTvPath = /\\/(tv-calcio-live|channels?|canali|live-tv|streams?)(\\b|\\/|$)/i.test(href);
+                const isMatchPath = /\\/(match|partita|game|evento|fixture|live)(\\/|-|_|$)/i.test(href);
 
-                if (hasItalianMarker(href) || hasItalianMarker(metaText)) {
-                    if (matchItems.length < maxMatches) {
+                if (isTvPath) {
+                    if (maxChannels === null || tvChannels.length < maxChannels) {
                         seen.add(href);
-                        matchItems.push({ url: href, name: cleanName(a, href), group: 'Partitecc Italia' });
+                        tvChannels.push({
+                            url: href,
+                            name: cleanName(a, href),
+                            group: `Partitecc TV - ${country}`
+                        });
+                    }
+                } else if (isMatchPath) {
+                    if (maxMatches === null || matchItems.length < maxMatches) {
+                        seen.add(href);
+                        matchItems.push({
+                            url: href,
+                            name: cleanName(a, href),
+                            group: `Partitecc Live - ${country}`
+                        });
                     }
                 }
             });
@@ -233,11 +277,17 @@ async def _collect_items_from_page(page, label, max_channels, max_matches):
 async def get_channels(context):
     page = await context.new_page()
     try:
-        await page.goto(f'{BASE}/channels', wait_until='domcontentloaded', timeout=30000)
-        items = await _collect_items_from_page(page, '/channels', MAX_CHANNELS, MAX_MATCHES)
-        if not items:
-            await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
-            items = await _collect_items_from_page(page, 'home', MAX_CHANNELS, MAX_MATCHES)
+        items = []
+        for path, label in [('/channels', '/channels'), ('/', 'home')]:
+            await page.goto(f'{BASE}{path}', wait_until='domcontentloaded', timeout=30000)
+            found = await _collect_items_from_page(page, label, MAX_CHANNELS, MAX_MATCHES)
+            seen_urls = {x['url'] for x in items}
+            for item in found:
+                if item['url'] not in seen_urls:
+                    items.append(item)
+                    seen_urls.add(item['url'])
+            if len(items) >= 20 and label == '/channels':
+                break
         return items
     finally:
         await page.close()
@@ -253,7 +303,7 @@ def is_valid_stream_url(u):
     return True
 
 
-async def extract_one(context, ch, results, lock, progress):
+async def extract_one(context, ch, results, seen_streams, lock, progress):
     name = ch['name']
     url = ch['url']
     group = ch.get('group', 'Partitecc')
@@ -309,20 +359,24 @@ async def extract_one(context, ch, results, lock, progress):
         if chosen:
             fixed = fix_url_region(chosen)
             async with lock:
-                results.append((name, fixed, group))
-                progress['ok'] += 1
-                n = progress['ok'] + progress['ko']
-            print(f"  OK  [{n:02d}/{progress['total']}] {name}", flush=True)
+                if fixed not in seen_streams:
+                    seen_streams.add(fixed)
+                    results.append((name, fixed, group))
+                    progress['ok'] += 1
+                else:
+                    progress['dup'] += 1
+                n = progress['ok'] + progress['ko'] + progress['dup']
+            print(f"  OK  [{n:02d}/{progress['total']}] ({group}) {name}", flush=True)
         else:
             async with lock:
                 progress['ko'] += 1
-                n = progress['ok'] + progress['ko']
+                n = progress['ok'] + progress['ko'] + progress['dup']
             print(f"  XX  [{n:02d}/{progress['total']}] {name}", flush=True)
 
     except Exception as e:
         async with lock:
             progress['ko'] += 1
-            n = progress['ok'] + progress['ko']
+            n = progress['ok'] + progress['ko'] + progress['dup']
         print(f"  !!  [{n:02d}/{progress['total']}] {name} ({type(e).__name__})", flush=True)
     finally:
         try:
@@ -331,30 +385,31 @@ async def extract_one(context, ch, results, lock, progress):
             pass
 
 
-async def extract_with_timeout(context, ch, results, lock, progress):
+async def extract_with_timeout(context, ch, results, seen_streams, lock, progress):
     try:
         await asyncio.wait_for(
-            extract_one(context, ch, results, lock, progress),
+            extract_one(context, ch, results, seen_streams, lock, progress),
             timeout=HARD_TIMEOUT
         )
     except asyncio.TimeoutError:
         async with lock:
             progress['ko'] += 1
-            n = progress['ok'] + progress['ko']
+            n = progress['ok'] + progress['ko'] + progress['dup']
         print(f"  T!  [{n:02d}/{progress['total']}] {ch['name']} (timeout)", flush=True)
 
 
 async def run_scraper(resolved_ips):
     results = []
+    seen_streams = set()
     lock = asyncio.Lock()
-    progress = {'ok': 0, 'ko': 0, 'total': 0}
+    progress = {'ok': 0, 'ko': 0, 'dup': 0, 'total': 0}
 
     async with async_playwright() as p:
-        host_rules = ','.join(f'MAP {HOST} {ip}' for ip in resolved_ips)
+        primary_ip = resolved_ips[0]
         launch_args = [
             '--disable-ipv6',
             '--disable-features=UseDnsHttpsSvcb',
-            f'--host-resolver-rules={host_rules}',
+            f'--host-resolver-rules=MAP {HOST} {primary_ip}',
         ]
 
         browser = await p.chromium.launch(headless=HEADLESS, args=launch_args)
@@ -368,7 +423,7 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_channels(context)
-        print(f"Elementi italiani selezionati (max {MAX_CHANNELS}+{MAX_MATCHES}): {len(items)}", flush=True)
+        print(f"Elementi selezionati (tutti i paesi): {len(items)}", flush=True)
 
         progress['total'] = len(items)
 
@@ -381,7 +436,7 @@ async def run_scraper(resolved_ips):
 
         async def worker(ch):
             async with sem:
-                await extract_with_timeout(context, ch, results, lock, progress)
+                await extract_with_timeout(context, ch, results, seen_streams, lock, progress)
                 if DELAY_SEC > 0:
                     await asyncio.sleep(DELAY_SEC)
 
@@ -395,9 +450,10 @@ async def run_scraper(resolved_ips):
 #  SALVATAGGIO M3U
 # ═══════════════════════════════════════════════════════════════
 def save_m3u(results, path):
+    sorted_results = sorted(results, key=lambda x: (x[2].lower(), x[0].lower()))
     with open(path, 'w', encoding='utf-8') as f:
         f.write('#EXTM3U\n')
-        for name, url, group in results:
+        for name, url, group in sorted_results:
             f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
             f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
             f.write(f'{url}\n')
@@ -420,11 +476,15 @@ def get_drive_service():
     creds = None
     if os.path.exists(TOKEN_FILE):
         creds = Credentials.from_authorized_user_file(TOKEN_FILE)
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+    if not creds:
+        raise RuntimeError(f"File credenziali Google Drive non trovato o non valido: {TOKEN_FILE}")
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
             creds.refresh(Request())
-            with open(TOKEN_FILE, 'w') as f:
+            with open(TOKEN_FILE, 'w', encoding='utf-8') as f:
                 f.write(creds.to_json())
+        else:
+            raise RuntimeError("Credenziali Google Drive scadute e senza refresh_token.")
     return build('drive', 'v3', credentials=creds)
 
 
@@ -444,11 +504,11 @@ def upload_to_drive(service, file_id, local_path):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  MAIN (senza menu, solo ITALY)
+#  MAIN (TUTTI I PAESI)
 # ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
-    print(f" Partite.cc scraper - ITALY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f" Partite.cc scraper - ALL COUNTRIES - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 50, flush=True)
 
     resolved_ips = resolve_ipv4(HOST)
@@ -458,20 +518,17 @@ async def main():
         print("Nessun IP IPv4 valido trovato.", flush=True)
         return
 
-    # ── 1. Scraper ──
     results = await run_scraper(resolved_ips)
 
     if not results:
         print("Nessun risultato. Stop.", flush=True)
         return
 
-    # ── 2. Salva M3U locale ──
     save_m3u(results, OUTPUT_FILE)
     local_hash = file_hash(OUTPUT_FILE)
     print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
     print(f"Hash locale:  {local_hash[:16]}...", flush=True)
 
-    # ── 3. Confronta con la versione su Drive ──
     print("\nControllo se il file su Drive e' cambiato...", flush=True)
     service = get_drive_service()
     remote_hash = drive_file_hash(service, DRIVE_FILE_ID)
@@ -481,8 +538,6 @@ async def main():
         return
 
     print("Contenuto DIVERSO (o file assente). Carico su Drive...", flush=True)
-
-    # ── 4. Upload ──
     upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
     print("Upload completato!", flush=True)
 
