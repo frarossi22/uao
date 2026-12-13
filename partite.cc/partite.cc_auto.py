@@ -240,7 +240,6 @@ async def get_live_channels(context):
                     });
                 };
 
-                // 1. Prima tutti gli eventi live / di oggi nelle sezioni
                 const secEntries = [];
                 document.querySelectorAll('section.gl-cmp').forEach(sec => {
                     const secText = sec.textContent || '';
@@ -272,7 +271,6 @@ async def get_live_channels(context):
                 secEntries.filter(x => x.isLive).forEach(x => addItem(x.href, x.name, x.grp, x.league, x.sport));
                 secEntries.filter(x => !x.isLive).forEach(x => addItem(x.href, x.name, x.grp, x.league, x.sport));
 
-                // 2. Eventuali altri link LIVE o canali embed di oggi
                 document.querySelectorAll('a[href]').forEach(a => {
                     if (maxMatches !== null && out.length >= maxMatches) return;
                     const txt = (a.textContent || '').replace(/\\s+/g, ' ').trim();
@@ -281,8 +279,15 @@ async def get_live_channels(context):
                                         a.classList.contains('gl-live') ||
                                         a.classList.contains('live') ||
                                         Boolean(a.querySelector('.gl-live, .live, [class*="live"]'));
-                    const isEmbed = href.includes('/__p/embed/player') || href.includes('/embed/') || href.includes('/live');
-                    if ((isLiveBadge || isEmbed) && !isOtherDay(a, txt)) {
+                    const isMatchOrEmbed = href.includes('/__p/embed/player') ||
+                                           href.includes('/embed/') ||
+                                           href.includes('/live') ||
+                                           href.includes('/match/') ||
+                                           href.includes('/event/') ||
+                                           href.includes('/game/') ||
+                                           href.includes('/stream') ||
+                                           href.includes('/watch');
+                    if ((isLiveBadge || isMatchOrEmbed) && !isOtherDay(a, txt)) {
                         const clean = txt.replace(/\\bLIVE\\b/gi, '').trim() || href;
                         addItem(href, clean, 'Partitecc LIVE', '', 'Football');
                     }
@@ -325,8 +330,20 @@ def is_valid_stream_url(u):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE STREAM (ANCHE DENTRO IFRAME / CLICK)
+#  ESTRAZIONE STREAM
 # ═══════════════════════════════════════════════════════════════
+async def click_play_in_frame(target):
+    for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
+        try:
+            loc = target.locator(sel).first
+            if await loc.count() > 0:
+                await loc.click(timeout=900)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
     url = ch['url']
@@ -352,36 +369,24 @@ async def extract_one(context, ch, results, lock, progress):
         except Exception:
             pass
 
+    async def on_frame_attached(frame):
+        try:
+            await asyncio.sleep(0.4)
+            await click_play_in_frame(frame)
+        except Exception:
+            pass
+
     page.on('request', on_request)
     page.on('response', on_response)
+    page.on('frameattached', lambda f: asyncio.create_task(on_frame_attached(f)))
 
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
+        await click_play_in_frame(page)
 
-        for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() > 0:
-                    await loc.click(timeout=1000)
-                    break
-            except Exception:
-                continue
-
-        # Prova anche a cliccare eventuali tab/canali stream o play dentro iframe
-        try:
-            for fr in page.frames:
-                if fr == page.main_frame:
-                    continue
-                for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
-                    try:
-                        loc = fr.locator(sel).first
-                        if await loc.count() > 0:
-                            await loc.click(timeout=800)
-                            break
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+        for fr in page.frames:
+            if fr != page.main_frame:
+                await click_play_in_frame(fr)
 
         waited_ms = 0
         while waited_ms < WAIT_SEC * 1000:
@@ -390,6 +395,9 @@ async def extract_one(context, ch, results, lock, progress):
             if captured:
                 await page.wait_for_timeout(800)
                 break
+            if waited_ms in (2000, 5000, 9000):
+                for fr in page.frames:
+                    await click_play_in_frame(fr)
             await page.wait_for_timeout(250)
             waited_ms += 250
 
