@@ -451,4 +451,4 @@ if __name__ == '__main__':
         print(traceback.format_exc())
 ```[cite: 2]
 
-Quando lo provi su Actions, dimmi pure cosa stampa la riga `[DEBUG /channels]`.
+Salva il file, fai push su GitHub e avvia il workflow su **Actions**. Quando gira, dimmi pure cosa stampa la riga `[DEBUG /channels]` e se trova canali.
