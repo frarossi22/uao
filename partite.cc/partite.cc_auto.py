@@ -23,10 +23,10 @@ DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
 PARALLEL = 6
-WAIT_SEC = 8
-HARD_TIMEOUT = 15
+WAIT_SEC = 10
+HARD_TIMEOUT = 18
 DELAY_SEC = 0.2
-PAGE_TIMEOUT = 12000
+PAGE_TIMEOUT = 15000
 HEADLESS = True
 
 UA = (
@@ -169,32 +169,41 @@ async def get_channels(context):
     try:
         await page.goto(f'{BASE}/channels', wait_until='domcontentloaded', timeout=30000)
         try:
-            await page.wait_for_selector('.chp-card, a[href*="/channel"], a[href*="/watch"]', timeout=8000)
+            await page.wait_for_selector(
+                '.chp-card, a[href*="/tv-calcio-live/"], a[href*="/channel"], a[href*="/watch"]',
+                timeout=8000,
+            )
         except Exception:
             pass
         await page.wait_for_timeout(2500)
-
-        title = await page.title()
-        total_links = await page.locator('a').count()
-        card_count = await page.locator('.chp-card').count()
-        print(
-            f"  [DEBUG /channels] url={page.url} | title={title!r} | "
-            f"links={total_links} | cards={card_count}"
-        )
 
         channels = await page.evaluate('''() => {
             const out = [];
             const seen = new Set();
 
+            const cleanName = (el, href) => {
+                const raw = (el.getAttribute('title') || el.textContent || '')
+                    .replace(/\\s+/g, ' ')
+                    .trim();
+                if (raw) return raw;
+                const slug = href.split('/').filter(Boolean).pop() || href;
+                return slug.replace(/-/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
+            };
+
             document.querySelectorAll('.chp-card').forEach(c => {
                 const a = c.querySelector('.chp-b') || c.querySelector('a[href]');
                 const n = c.querySelector('.chp-n') || a;
-                if (a && a.href && n) {
-                    const name = n.textContent.trim();
-                    if (!seen.has(a.href)) {
-                        seen.add(a.href);
-                        out.push({ url: a.href, name });
-                    }
+                if (a && a.href && !seen.has(a.href)) {
+                    seen.add(a.href);
+                    out.push({ url: a.href, name: (n && n.textContent.trim()) || cleanName(a, a.href) });
+                }
+            });
+
+            document.querySelectorAll('a[href*="/tv-calcio-live/"]').forEach(a => {
+                const href = a.href || '';
+                if (href && !seen.has(href)) {
+                    seen.add(href);
+                    out.push({ url: href, name: cleanName(a, href) });
                 }
             });
 
@@ -202,10 +211,8 @@ async def get_channels(context):
                 document.querySelectorAll('a[href]').forEach(a => {
                     const href = a.href || '';
                     if (/-(ita|italia)(?:[/?#]|$)/i.test(href) && !seen.has(href)) {
-                        const rawName = (a.getAttribute('title') || a.textContent || '').trim();
-                        const name = rawName || href.split('/').filter(Boolean).pop() || href;
                         seen.add(href);
-                        out.push({ url: href, name });
+                        out.push({ url: href, name: cleanName(a, href) });
                     }
                 });
             }
@@ -226,23 +233,25 @@ async def extract_one(context, ch, results, lock, progress):
     captured = []
     response_ok = []
 
+    def is_valid_stream_url(u):
+        if '.m3u8' not in u or 'token=' not in u:
+            return False
+        m = re.search(r'token=([^&]*)', u)
+        return bool(m and m.group(1) and m.group(1).strip())
+
     def on_request(req):
         try:
             u = req.url
-            if '.m3u8' in u and 'token=' in u:
-                m = re.search(r'token=([^&]*)', u)
-                if m and m.group(1) and u not in captured:
-                    captured.append(u)
+            if is_valid_stream_url(u) and u not in captured:
+                captured.append(u)
         except Exception:
             pass
 
     def on_response(resp):
         try:
             u = resp.url
-            if '.m3u8' in u and 'token=' in u and resp.status == 200:
-                m = re.search(r'token=([^&]*)', u)
-                if m and m.group(1) and u not in response_ok:
-                    response_ok.append(u)
+            if is_valid_stream_url(u) and resp.status == 200 and u not in response_ok:
+                response_ok.append(u)
         except Exception:
             pass
 
@@ -252,15 +261,25 @@ async def extract_one(context, ch, results, lock, progress):
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
 
+        # Prova a cliccare eventuali pulsanti/player se presenti
+        for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=1000)
+                    break
+            except Exception:
+                continue
+
         waited_ms = 0
         while waited_ms < WAIT_SEC * 1000:
             if response_ok:
                 break
             if captured:
-                await page.wait_for_timeout(400)
+                await page.wait_for_timeout(500)
                 break
-            await page.wait_for_timeout(200)
-            waited_ms += 200
+            await page.wait_for_timeout(250)
+            waited_ms += 250
 
         chosen = response_ok[0] if response_ok else (captured[0] if captured else None)
 
@@ -326,7 +345,10 @@ async def run_scraper():
         print(f"{'Login OK' if ok else 'Login DUBBIO'}")
 
         channels_all = await get_channels(context)
-        channels = [c for c in channels_all if ITALY_PATTERN.search(c['url'])]
+        channels = [
+            c for c in channels_all
+            if ITALY_PATTERN.search(c['url']) or ITALY_PATTERN.search(c['name'])
+        ]
         print(f"Canali italiani: {len(channels)} / {len(channels_all)} totali")
 
         progress['total'] = len(channels)
