@@ -21,9 +21,12 @@ OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
+LIVE_URLS = [
+    'https://www.partite.cc/campionato-calcio-diretta/italy/serie-a',
+]
+
 MAX_LIVE_MATCHES = None      # None = tutti i LIVE di oggi (esclusa Serie B); imposta 3 per max 3
-ONLY_TODAY = True            # Filtra gli eventi con data di oggi se presente
+ONLY_TODAY = True            # Filtra gli eventi con data di oggi
 
 PARALLEL = 1
 WAIT_SEC = 20
@@ -175,62 +178,80 @@ async def do_login(context):
 # ═══════════════════════════════════════════════════════════════
 #  ESTRAZIONE EVENTI LIVE DI OGGI (SOLO LIVE, ESCLUSA SERIE B)
 # ═══════════════════════════════════════════════════════════════
-async def get_live_channels(context):
+async def get_live_channels_from_url(context, target_url):
     today_str = datetime.now().strftime('%d.%m.%Y')
     page = await context.new_page()
     try:
-        await page.goto(LIVE_URL, wait_until='domcontentloaded', timeout=30000)
+        print(f"  [URL] Visito: {target_url}", flush=True)
+        await page.goto(target_url, wait_until='domcontentloaded', timeout=30000)
         try:
             await page.wait_for_load_state('networkidle', timeout=7000)
         except Exception:
             pass
-        await page.wait_for_timeout(2500)
-
-        total_sec = await page.locator('section.gl-cmp').count()
-        live_count = await page.locator('a.gl-ev.gl-live').count()
-        print(f"  [DEBUG football] data={today_str} | sezioni={total_sec} | LIVE={live_count}", flush=True)
+        await page.wait_for_timeout(2000)
 
         items = await page.evaluate(
-            '''({ maxMatches, baseUrl, todayStr, onlyToday }) => {
+            '''({ maxMatches, baseUrl, todayStr, onlyToday, pageUrl }) => {
                 const out = [];
                 const seenUrls = new Set();
                 const seenNames = new Set();
 
                 const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
 
-                const isMatchLiveToday = (el, sec) => {
-                    const elText = (el.innerText || el.textContent || '');
-                    const secText = (sec ? (sec.innerText || sec.textContent || '') : '');
-                    const combined = `${elText} ${secText}`;
+                const defaultLeague = (() => {
+                    try {
+                        const parts = new URL(pageUrl).pathname.split('/').filter(Boolean);
+                        return parts.length ? parts[parts.length - 1].replace(/-/g, ' ').toUpperCase() : 'SERIE A';
+                    } catch (e) {
+                        return 'SERIE A';
+                    }
+                })();
 
-                    // Esclude esplicitamente eventi terminati
-                    if (/\\b(FT|FULL\\s*TIME|ENDED|FINISHED)\\b/i.test(elText)) {
+                const extractDateFromRow = (row) => {
+                    const dateEl = row.querySelector('[data-ark-when], .sh-date');
+                    if (dateEl) {
+                        const startAttr = (dateEl.getAttribute('data-ark-start') || '').trim();
+                        if (startAttr.length >= 10) {
+                            const p = startAttr.slice(0, 10).split('-');
+                            if (p.length === 3) return `${p[2]}.${p[1]}.${p[0]}`;
+                        }
+                        const dAttr = (dateEl.getAttribute('data-ark-d') || '').trim();
+                        if (/^\\d{2}\\.\\d{2}$/.test(dAttr)) {
+                            const year = todayStr.split('.')[2];
+                            return `${dAttr}.${year}`;
+                        }
+                    }
+                    const txt = row.innerText || row.textContent || '';
+                    const fullMatch = txt.match(/\\b\\d{2}\\.\\d{2}\\.\\d{4}\\b/);
+                    if (fullMatch) return fullMatch[0];
+                    const shortMatch = txt.match(/\\b\\d{2}\\.\\d{2}\\b/);
+                    if (shortMatch) {
+                        const year = todayStr.split('.')[2];
+                        return `${shortMatch[0]}.${year}`;
+                    }
+                    return '';
+                };
+
+                const isLiveToday = (row) => {
+                    const txt = (row.innerText || row.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (/\\b(FT|FULL\\s*TIME|ENDED|FINISHED|POSTPONED|CANC)\\b/i.test(txt)) {
                         return false;
                     }
-
-                    // Deve essere marcato come LIVE
-                    const hasLiveClass = el.classList.contains('gl-live') || Boolean(el.querySelector('.gl-live, [class*="live"]'));
-                    const hasLiveText = /\\bLIVE\\b/i.test(elText);
-                    if (!hasLiveClass && !hasLiveText) {
+                    const hasLiveEl = Boolean(row.querySelector('.live, .gl-live, [class*="live"]'));
+                    const hasLiveWord = /(?:^|\\s)LIVE(?:\\s|$)/i.test(txt);
+                    if (!hasLiveEl && !hasLiveWord) {
                         return false;
                     }
-
-                    // Se richiesto, verifica che eventuali date presenti corrispondano a oggi
                     if (onlyToday) {
-                        const datesInEl = elText.match(/\\b\\d{2}\\.\\d{2}\\.\\d{4}\\b/g) || [];
-                        if (datesInEl.length > 0 && !datesInEl.includes(todayStr)) {
-                            return false;
-                        }
-                        const datesInSec = secText.match(/\\b\\d{2}\\.\\d{2}\\.\\d{4}\\b/g) || [];
-                        if (datesInEl.length === 0 && datesInSec.length > 0 && !datesInSec.includes(todayStr)) {
+                        const rowDate = extractDateFromRow(row);
+                        if (!rowDate || rowDate !== todayStr) {
                             return false;
                         }
                     }
-
                     return true;
                 };
 
-                const addItem = (href, name, group, league, sport) => {
+                const addItem = (href, name, group, league, sport, snippet) => {
                     if (!href) return;
                     if (/serie\\s*b/i.test(league) || /serie\\s*b/i.test(name)) return;
                     if (maxMatches !== null && out.length >= maxMatches) return;
@@ -250,18 +271,36 @@ async def get_live_channels(context):
                         group: group || 'Partitecc LIVE',
                         league: league || '',
                         sport: sport || 'Football',
+                        snippet: snippet || '',
                     });
                 };
 
+                // 1) Pagine campionato / lega (es. /campionato-calcio-diretta/italy/serie-a)
+                const shRows = document.querySelectorAll('a.sh-row[href]');
+                if (shRows.length > 0) {
+                    shRows.forEach(row => {
+                        if (!isLiveToday(row)) return;
+                        const leagueHead = row.closest('.sh-league')?.querySelector('.sh-league-head .meta')?.textContent?.trim() || defaultLeague;
+                        if (/serie\\s*b/i.test(leagueHead)) return;
+
+                        const home = row.querySelector('.sh-team.home .name')?.textContent?.trim() || '';
+                        const away = row.querySelector('.sh-team.away .name')?.textContent?.trim() || '';
+                        const name = (home && away) ? `${home} - ${away}` : (row.textContent || '').replace(/\\bLIVE\\b/gi, '').trim();
+                        const snippet = (row.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 90);
+                        addItem(row.href, name, `Partitecc LIVE - ${leagueHead}`, leagueHead, 'Football', snippet);
+                    });
+                    return out;
+                }
+
+                // 2) Fallback per pagine con sezioni section.gl-cmp
                 document.querySelectorAll('section.gl-cmp').forEach(sec => {
-                    const league = sec.getAttribute('data-gl-league') || '';
+                    const league = sec.getAttribute('data-gl-league') || defaultLeague;
                     if (/serie\\s*b/i.test(league)) return;
                     const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
                     const grp    = league ? `Partitecc LIVE - ${league}` : 'Partitecc LIVE';
 
                     sec.querySelectorAll('a.gl-ev[href]').forEach(a => {
-                        if (!isMatchLiveToday(a, sec)) return;
-
+                        if (!isLiveToday(a)) return;
                         const teams = a.querySelectorAll('.gl-nm');
                         let name = '';
                         if (teams.length >= 2) {
@@ -269,7 +308,8 @@ async def get_live_channels(context):
                         } else {
                             name = (a.textContent || '').replace(/\\bLIVE\\b/gi, '').trim();
                         }
-                        addItem(a.href, name, grp, league, sport);
+                        const snippet = (a.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 90);
+                        addItem(a.href, name, grp, league, sport, snippet);
                     });
                 });
 
@@ -280,15 +320,39 @@ async def get_live_channels(context):
                 'baseUrl': BASE,
                 'todayStr': today_str,
                 'onlyToday': ONLY_TODAY,
+                'pageUrl': target_url,
             },
         )
 
-        print(f"  [DEBUG football] match LIVE di oggi trovati: {len(items)}", flush=True)
+        print(f"  [DEBUG] data={today_str} | match LIVE di oggi trovati: {len(items)}", flush=True)
         for it in items:
-            print(f"      - [{it['league']}] {it['name']}", flush=True)
+            print(f"      - [{it['league']}] {it['name']}  -->  {it['snippet']}", flush=True)
         return items
     finally:
         await page.close()
+
+
+async def get_live_channels(context, urls):
+    merged = []
+    seen_urls = set()
+    seen_names = set()
+
+    for url in urls:
+        if not url:
+            continue
+        found = await get_live_channels_from_url(context, url)
+        for it in found:
+            n_key = normalize_key(it['name'])
+            if it['url'] in seen_urls or (n_key and n_key in seen_names):
+                continue
+            seen_urls.add(it['url'])
+            if n_key:
+                seen_names.add(n_key)
+            merged.append(it)
+            if MAX_LIVE_MATCHES is not None and len(merged) >= MAX_LIVE_MATCHES:
+                return merged
+
+    return merged
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -450,7 +514,7 @@ async def run_scraper(resolved_ips):
         ok = await do_login(context)
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
-        items = await get_live_channels(context)
+        items = await get_live_channels(context, LIVE_URLS)
         print(f"Match LIVE di oggi selezionati: {len(items)}", flush=True)
         progress['total'] = len(items)
 
