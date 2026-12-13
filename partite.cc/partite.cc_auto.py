@@ -3,7 +3,6 @@ import hashlib
 import os
 import re
 import socket
-import sys
 import traceback
 from datetime import datetime
 from playwright.async_api import async_playwright
@@ -15,24 +14,26 @@ from googleapiclient.http import MediaFileUpload
 # ═══════════════════════════════════════════════════════════════
 #  CONFIGURAZIONE
 # ═══════════════════════════════════════════════════════════════
-EMAIL        = 'erciciola@yahoo.it'
-PASSWORD     = 'franchino'
+EMAIL = 'erciciola@yahoo.it'
+PASSWORD = 'franchino'
 
-OUTPUT_FILE  = 'partite.cc_italy.m3u'
+OUTPUT_FILE = 'partite.cc_italy.m3u'
 
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
-TOKEN_FILE    = 'token.json'
+TOKEN_FILE = 'token.json'
 
-PARALLEL     = 6
-WAIT_SEC     = 8
+PARALLEL = 6
+WAIT_SEC = 8
 HARD_TIMEOUT = 15
-DELAY_SEC    = 0.2
+DELAY_SEC = 0.2
 PAGE_TIMEOUT = 12000
-HEADLESS     = True
+HEADLESS = True
 
-UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-      'AppleWebKit/537.36 (KHTML, like Gecko) '
-      'Chrome/120.0.0.0 Safari/537.36')
+UA = (
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) '
+    'Chrome/120.0.0.0 Safari/537.36'
+)
 
 HOST = 'www.partite.cc'
 BASE = f'https://{HOST}'
@@ -44,9 +45,12 @@ ITALY_PATTERN = re.compile(r'-(ita|italia)(?:[/?#]|$)', re.IGNORECASE)
 # ═══════════════════════════════════════════════════════════════
 #  RISOLUZIONE IPv4
 # ═══════════════════════════════════════════════════════════════
-DNS_BLACKLIST = {'1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
-                 '9.9.9.9', '208.67.222.222', '208.67.220.220',
-                 '127.0.0.1', '0.0.0.0'}
+DNS_BLACKLIST = {
+    '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
+    '9.9.9.9', '208.67.222.222', '208.67.220.220',
+    '127.0.0.1', '0.0.0.0'
+}
+
 
 def is_valid_site_ip(ip):
     if ip in DNS_BLACKLIST:
@@ -164,14 +168,48 @@ async def get_channels(context):
     page = await context.new_page()
     try:
         await page.goto(f'{BASE}/channels', wait_until='domcontentloaded', timeout=30000)
-        await page.wait_for_timeout(1800)
+        try:
+            await page.wait_for_selector('.chp-card, a[href*="/channel"], a[href*="/watch"]', timeout=8000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(2500)
+
+        title = await page.title()
+        total_links = await page.locator('a').count()
+        card_count = await page.locator('.chp-card').count()
+        print(
+            f"  [DEBUG /channels] url={page.url} | title={title!r} | "
+            f"links={total_links} | cards={card_count}"
+        )
+
         channels = await page.evaluate('''() => {
             const out = [];
+            const seen = new Set();
+
             document.querySelectorAll('.chp-card').forEach(c => {
-                const a = c.querySelector('.chp-b');
-                const n = c.querySelector('.chp-n');
-                if (a && n) out.push({url: a.href, name: n.textContent.trim()});
+                const a = c.querySelector('.chp-b') || c.querySelector('a[href]');
+                const n = c.querySelector('.chp-n') || a;
+                if (a && a.href && n) {
+                    const name = n.textContent.trim();
+                    if (!seen.has(a.href)) {
+                        seen.add(a.href);
+                        out.push({ url: a.href, name });
+                    }
+                }
             });
+
+            if (out.length === 0) {
+                document.querySelectorAll('a[href]').forEach(a => {
+                    const href = a.href || '';
+                    if (/-(ita|italia)(?:[/?#]|$)/i.test(href) && !seen.has(href)) {
+                        const rawName = (a.getAttribute('title') || a.textContent || '').trim();
+                        const name = rawName || href.split('/').filter(Boolean).pop() || href;
+                        seen.add(href);
+                        out.push({ url: href, name });
+                    }
+                });
+            }
+
             return out;
         }''')
         return channels
@@ -181,11 +219,11 @@ async def get_channels(context):
 
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
-    url  = ch['url']
+    url = ch['url']
 
     page = await context.new_page()
 
-    captured    = []
+    captured = []
     response_ok = []
 
     def on_request(req):
@@ -265,8 +303,8 @@ async def extract_with_timeout(context, ch, results, lock, progress):
 
 
 async def run_scraper():
-    results  = []
-    lock     = asyncio.Lock()
+    results = []
+    lock = asyncio.Lock()
     progress = {'ok': 0, 'ko': 0, 'total': 0}
 
     async with async_playwright() as p:
@@ -411,3 +449,6 @@ if __name__ == '__main__':
     except Exception:
         print("\nERRORE FATALE:\n")
         print(traceback.format_exc())
+```[cite: 2]
+
+Quando lo provi su Actions, dimmi pure cosa stampa la riga `[DEBUG /channels]`.
