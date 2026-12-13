@@ -3,15 +3,13 @@ import hashlib
 import os
 import re
 import socket
-import subprocess
 import traceback
 from datetime import datetime
-
-from google.auth.transport.requests import Request
+from playwright.async_api import async_playwright
 from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from playwright.async_api import async_playwright
 
 # ═══════════════════════════════════════════════════════════════
 #  CONFIGURAZIONE
@@ -19,12 +17,12 @@ from playwright.async_api import async_playwright
 EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
-LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
-OUTPUT_FILE = 'partite.cc_italy.m3u'
+OUTPUT_FILE = 'partite.cc_live_football.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-MAX_LIVE_MATCHES = None    # None = tutti i match LIVE della pagina
+LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
+MAX_LIVE_MATCHES = 25
 
 PARALLEL = 6
 WAIT_SEC = 15
@@ -50,9 +48,8 @@ BASE = f'https://{HOST}'
 DNS_BLACKLIST = {
     '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
     '9.9.9.9', '208.67.222.222', '208.67.220.220',
-    '127.0.0.1', '0.0.0.0',
+    '127.0.0.1', '0.0.0.0'
 }
-
 
 def is_valid_site_ip(ip):
     if ip in DNS_BLACKLIST:
@@ -69,28 +66,30 @@ def is_valid_site_ip(ip):
             pass
     return True
 
-
 def resolve_ipv4(host):
     ips = []
-    for dns in ('1.1.1.1', '8.8.8.8'):
-        try:
-            out = subprocess.check_output(
-                ['nslookup', '-type=A', host, dns],
-                stderr=subprocess.DEVNULL,
-                timeout=4,
-            ).decode('utf-8', errors='ignore')
-            for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
-                ip = m.group(1)
-                if is_valid_site_ip(ip) and ip not in ips:
-                    ips.append(ip)
-            for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
-                ip = m.group(1)
-                if is_valid_site_ip(ip) and ip not in ips:
-                    ips.append(ip)
-            if ips:
-                break
-        except Exception:
-            continue
+    try:
+        import subprocess
+        for dns in ('1.1.1.1', '8.8.8.8'):
+            try:
+                out = subprocess.check_output(
+                    ['nslookup', '-type=A', host, dns],
+                    stderr=subprocess.DEVNULL, timeout=4,
+                ).decode('utf-8', errors='ignore')
+                for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
+                    ip = m.group(1)
+                    if is_valid_site_ip(ip) and ip not in ips:
+                        ips.append(ip)
+                for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
+                    ip = m.group(1)
+                    if is_valid_site_ip(ip) and ip not in ips:
+                        ips.append(ip)
+                if ips:
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
 
     if not ips:
         try:
@@ -158,71 +157,84 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE DI TUTTI I MATCH LIVE DA LIVE_URL
+#  ESTRAZIONE MATCH E CANALI LIVE DA LIVE_URL
 # ═══════════════════════════════════════════════════════════════
-async def _collect_live_items(page, label, max_matches=None):
-    try:
-        await page.wait_for_load_state('networkidle', timeout=6000)
-    except Exception:
-        pass
-    await page.wait_for_timeout(2000)
-
-    total_sec = await page.locator('section.gl-cmp').count()
-    live_all = await page.locator('a.gl-ev.gl-live').count()
-    print(f"  [DEBUG {label}] sezioni={total_sec} | LIVE_all={live_all}", flush=True)
-
-    items = await page.evaluate(
-        '''({ maxMatches }) => {
-            const out = [];
-            const seen = new Set();
-
-            document.querySelectorAll('section.gl-cmp').forEach(sec => {
-                if (maxMatches !== null && out.length >= maxMatches) return;
-                const league = sec.getAttribute('data-gl-league') || '';
-                const sport = sec.getAttribute('data-gl-sport') || 'Football';
-
-                sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
-                    const href = a.href || '';
-                    if (!href || seen.has(href)) return;
-                    if (maxMatches !== null && out.length >= maxMatches) return;
-
-                    const teams = a.querySelectorAll('.gl-nm');
-                    let name = '';
-                    if (teams.length >= 2) {
-                        name = teams[0].textContent.trim() + ' - ' + teams[1].textContent.trim();
-                    } else {
-                        name = (a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
-                    }
-
-                    if (!name) name = href.split('/').pop() || href;
-
-                    seen.add(href);
-                    out.push({
-                        url: href,
-                        name: name,
-                        group: 'Partitecc LIVE',
-                        league: league,
-                        sport: sport,
-                    });
-                });
-            });
-
-            return out;
-        }''',
-        {'maxMatches': max_matches},
-    )
-
-    print(f"  [DEBUG {label}] match LIVE trovati: {len(items)}", flush=True)
-    for it in items:
-        print(f"      - [{it['league']}] {it['name']}", flush=True)
-    return items
-
-
 async def get_live_channels(context):
     page = await context.new_page()
     try:
         await page.goto(LIVE_URL, wait_until='domcontentloaded', timeout=30000)
-        return await _collect_live_items(page, 'live-sports', MAX_LIVE_MATCHES)
+        try:
+            await page.wait_for_load_state('networkidle', timeout=6000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(2000)
+
+        total_sec = await page.locator('section.gl-cmp').count()
+        live_count = await page.locator('a.gl-ev.gl-live').count()
+        print(f"  [DEBUG football] sezioni={total_sec} | LIVE={live_count}", flush=True)
+
+        items = await page.evaluate(
+            '''({ maxMatches, baseUrl }) => {
+                const out = [];
+                const seen = new Set();
+
+                const addItem = (href, name, group, league, sport) => {
+                    if (!href || out.length >= maxMatches) return;
+                    let abs = href;
+                    try { abs = new URL(href, baseUrl).href; } catch (e) {}
+                    if (seen.has(abs)) return;
+                    seen.add(abs);
+
+                    const clean = (name || '').replace(/\\s+/g, ' ').trim() || (abs.split('/').pop() || abs);
+                    out.push({
+                        url: abs,
+                        name: clean,
+                        group: group || 'Partitecc LIVE',
+                        league: league || '',
+                        sport: sport || 'Football',
+                    });
+                };
+
+                document.querySelectorAll('section.gl-cmp').forEach(sec => {
+                    const league = sec.getAttribute('data-gl-league') || '';
+                    const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
+                    const grp    = league ? `Partitecc LIVE - ${league}` : 'Partitecc LIVE';
+
+                    sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
+                        const teams = a.querySelectorAll('.gl-nm');
+                        let name = '';
+                        if (teams.length >= 2) {
+                            name = teams[0].textContent.trim() + ' - ' + teams[1].textContent.trim();
+                        } else {
+                            name = (a.textContent || '').replace(/\\bLIVE\\b/gi, '').trim();
+                        }
+                        addItem(a.href, name, grp, league, sport);
+                    });
+                });
+
+                if (out.length < maxMatches) {
+                    document.querySelectorAll('a[href]').forEach(a => {
+                        if (out.length >= maxMatches) return;
+                        const txt = (a.textContent || '').replace(/\\s+/g, ' ').trim();
+                        const href = a.getAttribute('href') || '';
+                        const isLive = /\\bLIVE\\b/i.test(txt) || a.classList.contains('gl-live') || a.classList.contains('live');
+                        const isEmbed = href.includes('/__p/embed/player');
+                        if (isLive || isEmbed) {
+                            const clean = txt.replace(/\\bLIVE\\b/gi, '').trim() || href;
+                            addItem(href, clean, 'Partitecc LIVE', '', 'Football');
+                        }
+                    });
+                }
+
+                return out;
+            }''',
+            {'maxMatches': MAX_LIVE_MATCHES, 'baseUrl': BASE},
+        )
+
+        print(f"  [DEBUG football] elementi LIVE trovati: {len(items)}", flush=True)
+        for it in items:
+            print(f"      - [{it['league']}] {it['name']}", flush=True)
+        return items
     finally:
         await page.close()
 
@@ -335,7 +347,7 @@ async def extract_with_timeout(context, ch, results, lock, progress):
     try:
         await asyncio.wait_for(
             extract_one(context, ch, results, lock, progress),
-            timeout=HARD_TIMEOUT,
+            timeout=HARD_TIMEOUT
         )
     except asyncio.TimeoutError:
         async with lock:
