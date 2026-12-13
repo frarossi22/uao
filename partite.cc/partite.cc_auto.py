@@ -18,7 +18,7 @@ from googleapiclient.http import MediaFileUpload
 EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
-OUTPUT_FILE = 'partite.cc_all_countries.m3u'
+OUTPUT_FILE = 'partite.cc_italy.m3u'
 
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
