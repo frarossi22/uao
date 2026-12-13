@@ -24,9 +24,9 @@ TOKEN_FILE = 'token.json'
 LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
 MAX_LIVE_MATCHES = None      # None = prende tutti i LIVE trovati (una volta ciascuno)
 
-PARALLEL = 5
-WAIT_SEC = 28
-HARD_TIMEOUT = 42
+PARALLEL = 4
+WAIT_SEC = 22
+HARD_TIMEOUT = 35
 DELAY_SEC = 0.25
 PAGE_TIMEOUT = 25000
 HEADLESS = True
@@ -163,7 +163,7 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE ESATTA DEGLI EVENTI LIVE (UNA VOLTA CIASCUNO)
+#  ESTRAZIONE EVENTI LIVE (UNA VOLTA CIASCUNO)
 # ═══════════════════════════════════════════════════════════════
 async def get_live_channels(context):
     page = await context.new_page()
@@ -260,13 +260,14 @@ async def get_live_channels(context):
 def is_valid_stream_url(u):
     if not u:
         return False
-    if '.m3u8' not in u and '.mpd' not in u:
+    low = u.lower()
+    if 'm3u8' not in low and 'mpd' not in low:
         return False
-    if 'token=' in u:
-        m = re.search(r'token=([^&]*)', u)
+    if 'token=' in low:
+        m = re.search(r'token=([^&]*)', u, re.I)
         if not m or not m.group(1).strip():
             return False
-    if 'exp=0' in u:
+    if 'exp=0' in low:
         return False
     return True
 
@@ -274,18 +275,32 @@ def is_valid_stream_url(u):
 # ═══════════════════════════════════════════════════════════════
 #  ESTRAZIONE STREAM
 # ═══════════════════════════════════════════════════════════════
-async def click_play_anywhere(page):
+async def trigger_player_and_channels(page):
     targets = [page] + [fr for fr in page.frames if fr != page.main_frame]
     for tgt in targets:
         for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
             try:
                 loc = tgt.locator(sel).first
                 if await loc.count() > 0:
-                    await loc.click(timeout=900)
-                    return True
+                    await loc.click(timeout=700)
+                    break
             except Exception:
                 continue
-    return False
+        for sel in [
+            'button[class*="channel"]', 'button[class*="stream"]',
+            'a[class*="channel"]', 'a[class*="stream"]',
+            '[data-stream]', 'button:has-text("CH")', 'button:has-text("Stream")'
+        ]:
+            try:
+                locs = tgt.locator(sel)
+                cnt = await locs.count()
+                for idx in range(min(cnt, 3)):
+                    try:
+                        await locs.nth(idx).click(timeout=500)
+                    except Exception:
+                        continue
+            except Exception:
+                continue
 
 
 async def extract_one(context, ch, results, lock, progress):
@@ -308,7 +323,7 @@ async def extract_one(context, ch, results, lock, progress):
     def on_response(resp):
         try:
             u = resp.url
-            if is_valid_stream_url(u) and resp.status == 200 and u not in response_ok:
+            if is_valid_stream_url(u) and resp.status in (200, 206) and u not in response_ok:
                 response_ok.append(u)
         except Exception:
             pass
@@ -318,7 +333,7 @@ async def extract_one(context, ch, results, lock, progress):
 
     try:
         await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
-        await click_play_anywhere(page)
+        await trigger_player_and_channels(page)
 
         waited_ms = 0
         while waited_ms < WAIT_SEC * 1000:
@@ -327,8 +342,8 @@ async def extract_one(context, ch, results, lock, progress):
             if captured:
                 await page.wait_for_timeout(800)
                 break
-            if waited_ms in (2500, 6000, 10000, 15000):
-                await click_play_anywhere(page)
+            if waited_ms in (2000, 5000, 9000, 13000):
+                await trigger_player_and_channels(page)
             await page.wait_for_timeout(250)
             waited_ms += 250
 
