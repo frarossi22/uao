@@ -543,4 +543,3 @@ if __name__ == '__main__':
     except Exception:
         print("\nERRORE FATALE:\n", flush=True)
         print(traceback.format_exc(), flush=True)
-```[cite: 2]
