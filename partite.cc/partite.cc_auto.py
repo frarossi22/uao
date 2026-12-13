@@ -23,7 +23,9 @@ OUTPUT_FILE = 'partite.cc_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-# None = analizza tutti i link validi trovati sulla pagina; oppure imposta un numero (es. 250)
+CHANNELS_URL = 'https://www.partite.cc/channels'
+
+# None = prende tutti i canali validi trovati su /channels; oppure imposta un numero
 MAX_ITEMS = None
 
 PARALLEL = 6
@@ -229,6 +231,7 @@ async def _collect_items_from_page(page, label, max_items):
                     const p = u.pathname.toLowerCase();
                     if (
                         p === '/' ||
+                        p === '/channels' ||
                         /^\\/(login|register|signup|logout|account|profilo|privacy|terms|cookie|contact|contatti|faq|leghe|leagues|home)(\\/|$)/.test(p)
                     ) {
                         return true;
@@ -267,7 +270,7 @@ async def _collect_items_from_page(page, label, max_items):
                 items.push({
                     url: href,
                     name,
-                    group: `Partitecc - ${country}`,
+                    group: `Partitecc TV - ${country}`,
                 });
             });
 
@@ -280,8 +283,12 @@ async def _collect_items_from_page(page, label, max_items):
 async def get_channels(context):
     page = await context.new_page()
     try:
-        await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
-        return await _collect_items_from_page(page, 'home', MAX_ITEMS)
+        await page.goto(CHANNELS_URL, wait_until='domcontentloaded', timeout=30000)
+        items = await _collect_items_from_page(page, '/channels', MAX_ITEMS)
+        if not items:
+            await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
+            items = await _collect_items_from_page(page, 'home-fallback', MAX_ITEMS)
+        return items
     finally:
         await page.close()
 
@@ -311,7 +318,7 @@ async def _try_click_play_in_scope(scope):
 async def extract_one(context, ch, results, seen_streams, lock, progress):
     name = ch['name']
     url = ch['url']
-    group = ch.get('group', 'Partitecc')
+    group = ch.get('group', 'Partitecc TV')
 
     page = await context.new_page()
 
@@ -429,12 +436,12 @@ async def run_scraper(resolved_ips):
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
         items = await get_channels(context)
-        print(f"Elementi selezionati (tutti i paesi): {len(items)}", flush=True)
+        print(f"Canali selezionati da /channels (tutti i paesi): {len(items)}", flush=True)
 
         progress['total'] = len(items)
 
         if not items:
-            print("Nessun elemento da elaborare.", flush=True)
+            print("Nessun canale da elaborare.", flush=True)
             await browser.close()
             return []
 
@@ -506,11 +513,11 @@ def upload_to_drive(service, file_id, local_path):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  MAIN (TUTTI I PAESI - SOVRASCRITTURA FORZATA)
+#  MAIN (TUTTI I PAESI DA /CHANNELS - SOVRASCRITTURA FORZATA)
 # ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
-    print(f" Partite.cc scraper - ALL COUNTRIES - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f" Partite.cc scraper - CHANNELS ALL COUNTRIES - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 50, flush=True)
 
     resolved_ips = resolve_ipv4(HOST)
