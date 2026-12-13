@@ -17,12 +17,11 @@ from googleapiclient.http import MediaFileUpload
 EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
 PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
 
-OUTPUT_FILE = 'partite.cc_italy.m3u'
+OUTPUT_FILE = 'partite.cc_live_italy.m3u'
 DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
-MAX_CHANNELS = 12
-MAX_MATCHES = 19
+MAX_LIVE_MATCHES = 12      # quanti match LIVE prendere al massimo
 
 PARALLEL = 6
 WAIT_SEC = 15
@@ -157,9 +156,10 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE MATCH ITALIANI
+#  ESTRAZIONE SOLO MATCH LIVE ITALIANI
 # ═══════════════════════════════════════════════════════════════
-async def _collect_italy_items(page, label, max_matches):
+async def _collect_live_italy_items(page, label, max_matches):
+    """Estrae SOLO i match italiani attualmente LIVE (classe gl-live)."""
     try:
         await page.wait_for_load_state('networkidle', timeout=6000)
     except Exception:
@@ -168,7 +168,8 @@ async def _collect_italy_items(page, label, max_matches):
 
     total_sec = await page.locator('section.gl-cmp').count()
     italy_sec = await page.locator('section.gl-cmp[data-gl-country="Italy"]').count()
-    print(f"  [DEBUG {label}] sezioni={total_sec} | Italy={italy_sec}", flush=True)
+    live_count = await page.locator('section.gl-cmp[data-gl-country="Italy"] a.gl-ev.gl-live').count()
+    print(f"  [DEBUG {label}] sezioni={total_sec} | Italy={italy_sec} | LIVE={live_count}", flush=True)
 
     items = await page.evaluate(
         '''({ maxMatches }) => {
@@ -179,7 +180,8 @@ async def _collect_italy_items(page, label, max_matches):
                 const league = sec.getAttribute('data-gl-league') || '';
                 const sport  = sec.getAttribute('data-gl-sport')  || 'Football';
 
-                sec.querySelectorAll('a.gl-ev[href]').forEach(a => {
+                // SOLO match con classe gl-live
+                sec.querySelectorAll('a.gl-ev.gl-live[href]').forEach(a => {
                     const href = a.href || '';
                     if (!href || seen.has(href)) return;
                     if (out.length >= maxMatches) return;
@@ -192,17 +194,13 @@ async def _collect_italy_items(page, label, max_matches):
                         name = (a.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
                     }
 
-                    const tEl = a.querySelector('.gl-t');
-                    const timeStr = tEl ? tEl.textContent.trim() : '';
-                    if (timeStr) name = `${name} (${timeStr})`;
-
                     if (!name) name = href.split('/').pop() || href;
 
                     seen.add(href);
                     out.push({
                         url: href,
                         name: name,
-                        group: 'Partitecc Italia',
+                        group: 'Partitecc LIVE',
                         league: league,
                         sport: sport,
                     });
@@ -214,64 +212,47 @@ async def _collect_italy_items(page, label, max_matches):
         {'maxMatches': max_matches},
     )
 
-    print(f"  [DEBUG {label}] match italiani trovati: {len(items)}", flush=True)
+    print(f"  [DEBUG {label}] match LIVE italiani trovati: {len(items)}", flush=True)
+    for it in items:
+        print(f"      - [{it['league']}] {it['name']}", flush=True)
     return items
 
 
-async def get_channels(context):
+async def get_live_channels(context):
+    """Estrae solo i match LIVE italiani dalla home."""
     page = await context.new_page()
     try:
         await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
-        try:
-            pill = page.locator('button.gl-pill[data-gl-v="Italy"]').first
-            if await pill.count() > 0:
-                try:
-                    await pill.click(timeout=2000)
-                    await page.wait_for_timeout(1200)
-                    print("  [INFO] filtro 'Italia' cliccato", flush=True)
-                except Exception as e:
-                    print(f"  [WARN] click filtro: {e}", flush=True)
-        except Exception:
-            pass
-
-        items = await _collect_italy_items(page, 'home', MAX_MATCHES)
-        if items:
-            return items
-
-        print("  [INFO] nessun match in home, provo /leagues", flush=True)
-        await page.goto(f'{BASE}/leagues', wait_until='domcontentloaded', timeout=30000)
-        items = await _collect_italy_items(page, '/leagues', MAX_MATCHES)
+        items = await _collect_live_italy_items(page, 'home', MAX_LIVE_MATCHES)
         return items
     finally:
         await page.close()
 
 
 # ═══════════════════════════════════════════════════════════════
-#  VALIDAZIONE STREAM (CORRETTA)
+#  VALIDAZIONE STREAM
 # ═══════════════════════════════════════════════════════════════
 def is_valid_stream_url(u):
     if not u:
         return False
     if '.m3u8' not in u and '.mpd' not in u:
         return False
-    # Scarta token vuoto
     if 'token=' in u:
         m = re.search(r'token=([^&]*)', u)
         if not m or not m.group(1).strip():
             return False
-    # Scarta exp=0 (stream non attivo)
     if 'exp=0' in u:
         return False
     return True
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE STREAM (CON SELEZIONE MIGLIORATA)
+#  ESTRAZIONE STREAM
 # ═══════════════════════════════════════════════════════════════
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
     url = ch['url']
-    group = ch.get('group', 'Partitecc')
+    group = ch.get('group', 'Partitecc LIVE')
 
     page = await context.new_page()
     captured = []
@@ -318,7 +299,6 @@ async def extract_one(context, ch, results, lock, progress):
             await page.wait_for_timeout(250)
             waited_ms += 250
 
-        # CORREZIONE: preferisci response_ok, altrimenti captured valido
         chosen = None
         if response_ok:
             chosen = response_ok[0]
@@ -392,12 +372,12 @@ async def run_scraper(resolved_ips):
         ok = await do_login(context)
         print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
 
-        items = await get_channels(context)
-        print(f"Elementi italiani selezionati: {len(items)}", flush=True)
+        items = await get_live_channels(context)
+        print(f"Match LIVE italiani selezionati: {len(items)}", flush=True)
         progress['total'] = len(items)
 
         if not items:
-            print("Nessun elemento da elaborare.", flush=True)
+            print("Nessun match LIVE in questo momento.", flush=True)
             await browser.close()
             return []
 
@@ -422,7 +402,6 @@ def save_m3u(results, path):
     seen = set()
     unique = []
     for name, url, group in results:
-        # Chiave di dedup: rimuovi token e exp (cambiano ad ogni run)
         key = re.sub(r'token=[^&]*', 'token=X', url)
         key = re.sub(r'exp=\d+', 'exp=X', key)
         if key in seen:
@@ -484,7 +463,7 @@ def upload_to_drive(service, file_id, local_path):
 # ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
-    print(f" Partite.cc scraper - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f" Partite.cc LIVE scraper - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 50, flush=True)
 
     resolved_ips = resolve_ipv4(HOST)
@@ -497,7 +476,7 @@ async def main():
     results = await run_scraper(resolved_ips)
 
     if not results:
-        print("Nessun risultato. Stop.", flush=True)
+        print("Nessun match LIVE trovato. Stop.", flush=True)
         return
 
     save_m3u(results, OUTPUT_FILE)
