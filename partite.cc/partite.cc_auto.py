@@ -481,23 +481,13 @@ def get_drive_service():
     return build('drive', 'v3', credentials=creds)
 
 
-def drive_file_hash(service, file_id):
-    try:
-        request = service.files().get_media(fileId=file_id)
-        content = request.execute()
-        return hashlib.sha256(content).hexdigest()
-    except Exception as e:
-        print(f"  (impossibile leggere da Drive: {e})", flush=True)
-        return None
-
-
 def upload_to_drive(service, file_id, local_path):
     media = MediaFileUpload(local_path, mimetype='audio/x-mpegurl', resumable=False)
     service.files().update(fileId=file_id, media_body=media).execute()
 
 
 # ═══════════════════════════════════════════════════════════════
-#  MAIN (TUTTI I PAESI)
+#  MAIN (TUTTI I PAESI - SOVRASCRITTURA FORZATA)
 # ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
@@ -519,18 +509,11 @@ async def main():
 
     save_m3u(results, OUTPUT_FILE)
     local_hash = file_hash(OUTPUT_FILE)
-    print(f"\nFile salvato: {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
+    print(f"\nFile salvato (sovrascritto): {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
     print(f"Hash locale:  {local_hash[:16]}...", flush=True)
 
-    print("\nControllo se il file su Drive e' cambiato...", flush=True)
+    print("\nCarico il file su Drive (sovrascrittura forzata)...", flush=True)
     service = get_drive_service()
-    remote_hash = drive_file_hash(service, DRIVE_FILE_ID)
-
-    if remote_hash and remote_hash == local_hash:
-        print("Contenuto IDENTICO. Nessun upload necessario.", flush=True)
-        return
-
-    print("Contenuto DIVERSO (o file assente). Carico su Drive...", flush=True)
     upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
     print("Upload completato!", flush=True)
 
