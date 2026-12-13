@@ -444,21 +444,17 @@ async def run_scraper(resolved_ips):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  SALVATAGGIO M3U (UNA VOLTA PER CANALE E PER STREAM)
+#  SALVATAGGIO M3U (UNA VOLTA PER MATCH/CANALE)
 # ═══════════════════════════════════════════════════════════════
 def save_m3u(results, path):
     seen_names = set()
-    seen_urls = set()
     unique = []
 
     for name, url, group in results:
         n_key = normalize_key(name)
-        u_key = re.sub(r'token=[^&]*', 'token=X', url)
-        u_key = re.sub(r'exp=\d+', 'exp=X', u_key)
-        if n_key in seen_names or u_key in seen_urls:
+        if n_key in seen_names:
             continue
         seen_names.add(n_key)
-        seen_urls.add(u_key)
         unique.append((name, url, group))
 
     with open(path, 'w', encoding='utf-8') as f:
