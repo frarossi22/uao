@@ -43,7 +43,10 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
 HOST = 'www.partite.cc'
 BASE = f'https://{HOST}'
 
-ITALY_PATTERN = re.compile(r'-(ita|italia)(?:[/?#]|$)', re.IGNORECASE)
+ITALY_PATTERN = re.compile(
+    r'(?:^|[^a-z0-9])(ita|italia|sky|dazn|serie[-_ ]?[ab]|coppa[-_ ]italia|supercoppa)(?:$|[^a-z0-9])',
+    re.IGNORECASE,
+)
 STREAM_PATH_PATTERN = re.compile(
     r'/(tv-calcio-live|campionato-calcio-diretta|streaming-calcio-partita-in-diretta-hd|channels?)/',
     re.IGNORECASE,
