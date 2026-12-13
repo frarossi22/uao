@@ -25,7 +25,8 @@ TOKEN_FILE = 'token.json'
 
 CHANNELS_URL = 'https://www.partite.cc/channels'
 
-ONLY_ITALIA = True
+# Solo canali TV italiani (niente partite/eventi, niente futuro, niente altri paesi)
+ONLY_ITALIA_CHANNELS = True
 MAX_ITEMS = None
 
 PARALLEL = 4
@@ -130,26 +131,57 @@ async def do_login(context):
         await page.goto(f'{BASE}/login', wait_until='domcontentloaded', timeout=30000)
         await page.wait_for_timeout(1200)
 
-        for sel in ['input[name="username"]', 'input[name="email"]', 'input[type="text"]']:
+        user_filled = False
+        for sel in [
+            'form input[name="username"]:visible',
+            'form input[name="email"]:visible',
+            'form input[name="login"]:visible',
+            'form input[type="email"]:visible',
+            'form input[type="text"]:visible',
+            'input[name="username"]:visible',
+            'input[name="email"]:visible',
+            'input[type="text"]:visible',
+        ]:
             try:
-                await page.fill(sel, EMAIL, timeout=3000)
-                break
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.fill(EMAIL, timeout=3000)
+                    user_filled = True
+                    break
             except Exception:
                 continue
 
-        for sel in ['input[name="password"]', 'input[type="password"]']:
+        pass_filled = False
+        for sel in [
+            'form input[name="password"]:visible',
+            'form input[type="password"]:visible',
+            'input[name="password"]:visible',
+            'input[type="password"]:visible',
+        ]:
             try:
-                await page.fill(sel, PASSWORD, timeout=3000)
-                break
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.fill(PASSWORD, timeout=3000)
+                    pass_filled = True
+                    break
             except Exception:
                 continue
 
         clicked = False
-        for sel in ['button[type="submit"]', 'input[type="submit"]', 'button:has-text("Accedi")', 'button:has-text("Login")']:
+        for sel in [
+            'form button[type="submit"]:visible',
+            'form input[type="submit"]:visible',
+            'button[type="submit"]:visible',
+            'input[type="submit"]:visible',
+            'button:has-text("Accedi"):visible',
+            'button:has-text("Login"):visible',
+        ]:
             try:
-                await page.click(sel, timeout=3000)
-                clicked = True
-                break
+                loc = page.locator(sel).first
+                if await loc.count() > 0:
+                    await loc.click(timeout=3000)
+                    clicked = True
+                    break
             except Exception:
                 continue
         if not clicked:
@@ -158,8 +190,19 @@ async def do_login(context):
         await page.wait_for_timeout(2500)
         cookies = await context.cookies()
         names = [c['name'] for c in cookies]
-        print(f"  [DEBUG login] post_url={page.url} | cookies={names}", flush=True)
-        return any('ark' in n or 'session' in n or 'token' in n for n in names)
+        body_text = ''
+        try:
+            body_text = (await page.inner_text('body'))[:400]
+        except Exception:
+            pass
+        has_err = bool(re.search(r'(errore|invalid|wrong|credenziali|password|not found)', body_text, re.I))
+        print(
+            f"  [DEBUG login] user_ok={user_filled} pass_ok={pass_filled} "
+            f"post_url={page.url} | err={has_err} | cookies={names}",
+            flush=True,
+        )
+        logged_in = ('/login' not in page.url) or (len(names) > 1 and not has_err)
+        return logged_in
     finally:
         await page.close()
 
@@ -175,11 +218,23 @@ async def _collect_items_from_page(page, label, max_items):
     print(f"  [DEBUG {label}] url={page.url} | a={total_links}", flush=True)
 
     return await page.evaluate(
-        '''({ maxItems, baseHost, onlyItalia }) => {
+        '''({ maxItems, baseHost, onlyItaliaChannels }) => {
             const seen = new Set();
             const items = [];
 
-            const italiaRe = /(ita|italia|\(ita\)|serie\\s*[abc]|sky\\s*(sport|calcio|go|uno|arena)|dazn|rai\\s*(1|2|3|sport)|mediaset|canale\\s*5|italia\\s*1|sportitalia|now\\s*tv|lba)/i;
+            // Canali TV italiani veri (esclude partite, eventi LIVE e date future)
+            const italiaChannelRe = /(?:\\(\\s*it(?:a|alia)?\\s*\\)|\\bitalia\\b|\\bita\\b|\\bsky\\s*(?:sport|calcio|go|uno|arena|motogp|f1)\\b|\\bdazn\\s*(?:1|2|3|ita|italia)\\b|\\brai\\s*(?:1|2|3|sport)\\b|\\bmediaset\\b|\\bcanale\\s*5\\b|\\bitalia\\s*1\\b|\\bsportitalia\\b|\\bnow\\s*tv\\b|\\blba\\s*tv\\b)/i;
+
+            const foreignTagRe = /\\(\\s*(?:alb|aut|bel|bih|bra|bul|can|che|cos|cro|cze|deu|dnk|ell|esp|fra|gbr|ger|gre|hrv|irl|mex|ned|nld|pol|por|prt|rom|rou|srb|svk|svn|tur|uk|usa)\\s*\\)/i;
+
+            const isMatchOrEvent = (href, name) => {
+                const h = (href || '').toLowerCase();
+                const n = (name || '').toLowerCase().trim();
+                if (/partita-in-diretta|match|event|vs-/.test(h)) return true;
+                if (/\\bvs\\b|\\b–\\b|\\b-\\s+/.test(n) && n.startsWith('live')) return true;
+                if (n.startsWith('live ') && !italiaChannelRe.test(n)) return true;
+                return false;
+            };
 
             const isFutureOrScheduled = (text) => {
                 const t = (text || '').trim();
@@ -196,7 +251,7 @@ async def _collect_items_from_page(page, label, max_items):
                     el.textContent ||
                     ''
                 ).replace(/\\s+/g, ' ').trim();
-                if (raw && raw.length >= 2 && raw.length < 160) return raw;
+                if (raw && raw.length >= 2 && raw.length < 120) return raw;
                 try {
                     const pathname = new URL(href).pathname;
                     const slug = pathname.split('/').filter(Boolean).pop() || href;
@@ -230,8 +285,12 @@ async def _collect_items_from_page(page, label, max_items):
                 if (isFutureOrScheduled(name) || isFutureOrScheduled(fullText)) {
                     return true;
                 }
-                if (onlyItalia && !italiaRe.test(href + ' ' + name + ' ' + fullText)) {
+                if (foreignTagRe.test(name)) {
                     return true;
+                }
+                if (onlyItaliaChannels) {
+                    if (isMatchOrEvent(href, name)) return true;
+                    if (!italiaChannelRe.test(name + ' ' + href)) return true;
                 }
                 return false;
             };
@@ -241,19 +300,8 @@ async def _collect_items_from_page(page, label, max_items):
                 const href = a.href || '';
                 if (seen.has(href)) return;
 
-                const container = a.closest('tr, li, .card, .match, .event, .item, .row, section, div') || a.parentElement;
-                const metaText = [
-                    a.getAttribute('title') || '',
-                    a.getAttribute('aria-label') || '',
-                    a.getAttribute('data-lang') || '',
-                    a.getAttribute('data-country') || '',
-                    a.closest('[data-country]')?.getAttribute('data-country') || '',
-                    container ? (container.innerText || container.textContent || '').slice(0, 220) : '',
-                    a.textContent || ''
-                ].join(' ');
-
                 const name = cleanName(a, href);
-                if (isSkippable(href, name, metaText)) return;
+                if (isSkippable(href, name, name)) return;
 
                 seen.add(href);
                 items.push({
@@ -265,7 +313,7 @@ async def _collect_items_from_page(page, label, max_items):
 
             return items;
         }''',
-        {'maxItems': max_items, 'baseHost': HOST, 'onlyItalia': ONLY_ITALIA},
+        {'maxItems': max_items, 'baseHost': HOST, 'onlyItaliaChannels': ONLY_ITALIA_CHANNELS},
     )
 
 
@@ -512,11 +560,11 @@ def upload_to_drive(service, file_id, local_path):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  MAIN (SOLO ITALIA - SOVRASCRITTURA FORZATA)
+#  MAIN (SOLO CANALI ITALIA - SOVRASCRITTURA FORZATA)
 # ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
-    print(f" Partite.cc scraper - ITALIA ONLY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f" Partite.cc scraper - ITALIA CHANNELS ONLY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 50, flush=True)
 
     resolved_ips = resolve_ipv4(HOST)
