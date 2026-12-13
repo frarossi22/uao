@@ -1,613 +1,446 @@
-import asyncio
-import hashlib
+import argparse
+import json
+import logging
 import os
-import re
-import socket
-import subprocess
-import traceback
-from datetime import datetime
-from playwright.async_api import async_playwright
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
-
-# ═══════════════════════════════════════════════════════════════
-#  CONFIGURAZIONE
-# ═══════════════════════════════════════════════════════════════
-EMAIL = os.environ.get('PARTITECC_EMAIL', 'erciciola@yahoo.it')
-PASSWORD = os.environ.get('PARTITECC_PASSWORD', 'franchino')
-
-OUTPUT_FILE = 'partite.cc_italy.m3u'
-
-DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
-TOKEN_FILE = 'token.json'
-
-CHANNELS_URL = 'https://www.partite.cc/channels'
-
-ONLY_ITALIA_CHANNELS = True
-MAX_ITEMS = None
-
-PARALLEL = 4
-WAIT_SEC = 8
-HARD_TIMEOUT = 15
-DELAY_SEC = 0.1
-PAGE_TIMEOUT = 12000
-HEADLESS = True
-
-UA = (
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-    'AppleWebKit/537.36 (KHTML, like Gecko) '
-    'Chrome/120.0.0.0 Safari/537.36'
-)
-
-HOST = 'www.partite.cc'
-BASE = f'https://{HOST}'
-# ═══════════════════════════════════════════════════════════════
+import signal
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page, sync_playwright
 
 
-# ═══════════════════════════════════════════════════════════════
-#  RISOLUZIONE IPv4
-# ═══════════════════════════════════════════════════════════════
-DNS_BLACKLIST = {
-    '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
-    '9.9.9.9', '208.67.222.222', '208.67.220.220',
-    '127.0.0.1', '0.0.0.0'
-}
+STOP_REQUESTED = False
 
 
-def is_valid_site_ip(ip):
-    if ip in DNS_BLACKLIST:
-        return False
-    if ip.startswith('127.') or ip.startswith('0.'):
-        return False
-    if ip.startswith('10.') or ip.startswith('192.168.'):
-        return False
-    if ip.startswith('172.'):
-        try:
-            if 16 <= int(ip.split('.')[1]) <= 31:
-                return False
-        except Exception:
-            pass
-    return True
+def handle_signal(signum, _frame):
+    """Imposta il flag di arresto ordinato alla ricezione di SIGINT o SIGTERM."""
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+    logging.warning("Ricevuto segnale %s: completamento del ciclo in corso e chiusura...", signum)
 
 
-def resolve_ipv4(host):
-    ips = []
-    for dns in ('1.1.1.1', '8.8.8.8'):
-        try:
-            out = subprocess.check_output(
-                ['nslookup', '-type=A', host, dns],
-                stderr=subprocess.DEVNULL, timeout=4,
-            ).decode('utf-8', errors='ignore')
-            for m in re.finditer(r'Addresses?:\s+((?:\d{1,3}\.){3}\d{1,3})', out):
-                ip = m.group(1)
-                if is_valid_site_ip(ip) and ip not in ips:
-                    ips.append(ip)
-            for m in re.finditer(r'^Address:\s+((?:\d{1,3}\.){3}\d{1,3})', out, re.M):
-                ip = m.group(1)
-                if is_valid_site_ip(ip) and ip not in ips:
-                    ips.append(ip)
-            if ips:
-                break
-        except Exception:
-            continue
+def setup_logging(log_file: Path) -> None:
+    """Configura logging su console e su file."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
-    if not ips:
-        try:
-            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
-            for _, _, _, _, addr in infos:
-                if is_valid_site_ip(addr[0]) and addr[0] not in ips:
-                    ips.append(addr[0])
-        except Exception:
-            pass
-    return ips
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    root_logger.handlers.clear()
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(formatter)
+
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+
+    root_logger.addHandler(console_handler)
+    root_logger.addHandler(file_handler)
 
 
-# ═══════════════════════════════════════════════════════════════
-#  FIX REGIONE
-# ═══════════════════════════════════════════════════════════════
-def fix_url_region(url):
-    m = re.search(r'[?&]ark_r=([^&]+)', url)
-    if not m:
-        return url
-    region = m.group(1).strip()
-    if not region:
-        return url
-    return re.sub(
-        r'^https?://[^.]+\.streamhostingcdn\.top',
-        f'https://{region}.streamhostingcdn.top',
-        url,
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def collect_dom_diagnostics(page: Page) -> Dict[str, Any]:
+    """Esegue script JS nel contesto della pagina per raccogliere metadati e struttura DOM."""
+    return page.evaluate(
+        """
+        () => {
+            const safeText = (el) => (el && el.innerText ? el.innerText.trim().slice(0, 120) : '');
+
+            const metaTags = Array.from(document.querySelectorAll('meta')).map(m => ({
+                name: m.getAttribute('name') || null,
+                property: m.getAttribute('property') || null,
+                content: (m.getAttribute('content') || '').slice(0, 200)
+            }));
+
+            const scripts = Array.from(document.querySelectorAll('script')).map(s => ({
+                src: s.src || null,
+                type: s.type || 'text/javascript',
+                async: Boolean(s.async),
+                defer: Boolean(s.defer),
+                inlineLength: s.src ? 0 : (s.textContent || '').length
+            }));
+
+            const iframes = Array.from(document.querySelectorAll('iframe')).map(f => ({
+                id: f.id || null,
+                name: f.name || null,
+                src: f.src || null,
+                sandbox: f.getAttribute('sandbox') || null
+            }));
+
+            const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map(a => ({
+                text: safeText(a),
+                href: a.href
+            }));
+
+            const navEntries = performance.getEntriesByType('navigation');
+            const navTiming = navEntries && navEntries.length > 0 ? {
+                type: navEntries[0].type,
+                domContentLoadedMs: Math.round(navEntries[0].domContentLoadedEventEnd),
+                loadEventMs: Math.round(navEntries[0].loadEventEnd),
+                transferSize: navEntries[0].transferSize
+            } : null;
+
+            return Promise.resolve({
+                title: document.title,
+                url: window.location.href,
+                readyState: document.readyState,
+                userAgent: navigator.userAgent,
+                language: navigator.language,
+                viewport: {
+                    width: window.innerWidth,
+                    height: window.innerHeight
+                },
+                counts: {
+                    links: document.querySelectorAll('a[href]').length,
+                    scripts: scripts.length,
+                    iframes: iframes.length,
+                    images: document.querySelectorAll('img').length,
+                    videos: document.querySelectorAll('video').length
+                },
+                navigationTiming: navTiming,
+                metaTags: metaTags.slice(0, 30),
+                scripts: scripts.slice(0, 50),
+                iframes: iframes.slice(0, 20),
+                sampleLinks: links
+            });
+        }
+        """
     )
 
 
-# ═══════════════════════════════════════════════════════════════
-#  SCRAPER
-# ═══════════════════════════════════════════════════════════════
-async def do_login(context):
-    page = await context.new_page()
-    try:
-        await page.goto(f'{BASE}/login', wait_until='domcontentloaded', timeout=30000)
-        await page.wait_for_timeout(1200)
+def summarize_network(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Calcola statistiche sintetiche sugli eventi di rete raccolti."""
+    by_resource = Counter()
+    by_status = Counter()
+    by_domain = Counter()
 
-        user_filled = False
-        for sel in [
-            'form input[name="username"]:visible',
-            'form input[name="email"]:visible',
-            'form input[name="login"]:visible',
-            'form input[type="email"]:visible',
-            'form input[type="text"]:visible',
-            'input[name="username"]:visible',
-            'input[name="email"]:visible',
-            'input[type="text"]:visible',
-        ]:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() > 0:
-                    await loc.fill(EMAIL, timeout=3000)
-                    user_filled = True
-                    break
-            except Exception:
-                continue
-
-        pass_filled = False
-        for sel in [
-            'form input[name="password"]:visible',
-            'form input[type="password"]:visible',
-            'input[name="password"]:visible',
-            'input[type="password"]:visible',
-        ]:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() > 0:
-                    await loc.fill(PASSWORD, timeout=3000)
-                    pass_filled = True
-                    break
-            except Exception:
-                continue
-
-        clicked = False
-        for sel in [
-            'form button[type="submit"]:visible',
-            'form input[type="submit"]:visible',
-            'button[type="submit"]:visible',
-            'input[type="submit"]:visible',
-            'button:has-text("Accedi"):visible',
-            'button:has-text("Login"):visible',
-        ]:
-            try:
-                loc = page.locator(sel).first
-                if await loc.count() > 0:
-                    await loc.click(timeout=3000)
-                    clicked = True
-                    break
-            except Exception:
-                continue
-        if not clicked:
-            await page.keyboard.press('Enter')
-
-        await page.wait_for_timeout(2500)
-        cookies = await context.cookies()
-        names = [c['name'] for c in cookies]
-        body_text = ''
+    for ev in events:
+        url = ev.get("url", "")
         try:
-            body_text = re.sub(r'\s+', ' ', (await page.inner_text('body')))[:240]
-        except Exception:
+            host = url.split("://", 1)[1].split("/", 1)[0]
+            if host:
+                by_domain[host] += 1
+        except IndexError:
             pass
-        has_err = bool(re.search(r'(errore|invalid|wrong|credenziali|password|not found)', body_text, re.I))
-        print(
-            f"  [DEBUG login] user_ok={user_filled} pass_ok={pass_filled} "
-            f"post_url={page.url} | err={has_err} | cookies={names} | msg={body_text}",
-            flush=True,
-        )
-        logged_in = ('/login' not in page.url) or (len(names) > 1 and not has_err)
-        return logged_in
-    finally:
-        await page.close()
+
+        if ev.get("type") == "request" and ev.get("resource_type"):
+            by_resource[ev["resource_type"]] += 1
+        elif ev.get("type") == "response" and ev.get("status") is not None:
+            by_status[str(ev["status"])] += 1
+
+    return {
+        "total_events": len(events),
+        "by_resource_type": dict(by_resource.most_common()),
+        "by_status_code": dict(by_status.most_common()),
+        "top_domains": dict(by_domain.most_common(25)),
+    }
 
 
-async def _collect_items_from_page(page, label, max_items):
-    try:
-        await page.wait_for_load_state('networkidle', timeout=5000)
-    except Exception:
-        pass
-    await page.wait_for_timeout(1500)
-
-    total_links = await page.locator('a[href]').count()
-    print(f"  [DEBUG {label}] url={page.url} | a={total_links}", flush=True)
-
-    return await page.evaluate(
-        '''({ maxItems, baseHost, onlyItaliaChannels }) => {
-            const seen = new Set();
-            const items = [];
-            const sampleMatches = [];
-
-            const italiaChannelRe = /(?:\\(\\s*it(?:a|alia)?\\s*\\)|\\bitalia\\b|\\bita\\b|\\bsky\\s*(?:sport|calcio|go|uno|arena|motogp|f1|cinema|tg24)?\\b|\\bdazn\\b|\\brai\\s*(?:1|2|3|sport|news|movie|premium)?\\b|\\bmediaset\\b|\\bcanale\\s*5\\b|\\bitalia\\s*1\\b|\\bsportitalia\\b|\\bnow\\s*tv\\b|\\blba\\b|\\bserie\\s*[abc]\\b)/i;
-
-            const foreignTagRe = /\\(\\s*(?:alb|aut|bel|bih|bra|bul|can|che|cos|cro|cze|deu|dnk|ell|esp|fra|gbr|ger|gre|hrv|irl|mex|ned|nld|pol|por|prt|rom|rou|srb|svk|svn|tur|uk|usa)\\s*\\)/i;
-
-            const isMatchOrEvent = (href, name) => {
-                const h = (href || '').toLowerCase();
-                const n = (name || '').toLowerCase().trim();
-                if (/partita-in-diretta|match|event|vs-/.test(h)) return true;
-                if (n.startsWith('live ') && !italiaChannelRe.test(n)) return true;
-                return false;
-            };
-
-            const isFutureOrScheduled = (text) => {
-                const t = (text || '').trim();
-                if (/\\b(lun|mar|mer|gio|ven|sab|dom)\\s+\\d{1,2}\\.\\d{1,2}\\b/i.test(t)) return true;
-                if (/\\b(upcoming|future|soon|scheduled|prossima)\\b/i.test(t)) return true;
-                return false;
-            };
-
-            const cleanName = (el, href) => {
-                const raw = (
-                    el.getAttribute('title') ||
-                    el.getAttribute('aria-label') ||
-                    el.innerText ||
-                    el.textContent ||
-                    ''
-                ).replace(/\\s+/g, ' ').trim();
-                if (raw && raw.length >= 2 && raw.length < 140) return raw;
-                try {
-                    const pathname = new URL(href).pathname;
-                    const slug = pathname.split('/').filter(Boolean).pop() || href;
-                    return slug.replace(/[-_]+/g, ' ').replace(/\\b\\w/g, c => c.toUpperCase());
-                } catch {
-                    return href;
-                }
-            };
-
-            const isSkippable = (href, name, fullText) => {
-                if (!href) return true;
-                if (href.startsWith('javascript:') || href.startsWith('#') || href.startsWith('mailto:')) return true;
-                try {
-                    const u = new URL(href);
-                    if (u.hostname !== baseHost && !u.hostname.endsWith('.' + baseHost)) return true;
-                    const p = u.pathname.toLowerCase();
-                    if (
-                        p === '/' ||
-                        p === '/channels' ||
-                        /^\\/(login|register|signup|logout|account|profilo|privacy|terms|cookie|contact|contatti|faq|leghe|leagues|home|films|series)(\\/|$)/.test(p)
-                    ) {
-                        return true;
-                    }
-                } catch {
-                    return true;
-                }
-                const lowName = (name || '').toLowerCase().trim();
-                if (!lowName || ['home', 'leghe', 'canali', 'channels', 'accedi', 'registrati', 'login', 'film', 'serie tv'].includes(lowName)) {
-                    return true;
-                }
-                if (isFutureOrScheduled(name) || isFutureOrScheduled(fullText)) {
-                    return true;
-                }
-                if (foreignTagRe.test(name)) {
-                    return true;
-                }
-                if (onlyItaliaChannels) {
-                    if (isMatchOrEvent(href, name)) return true;
-                    if (!italiaChannelRe.test(name + ' ' + href + ' ' + fullText)) return true;
-                }
-                return false;
-            };
-
-            document.querySelectorAll('a[href]').forEach(a => {
-                const href = a.href || '';
-                const name = cleanName(a, href);
-                const container = a.closest('tr, li, .card, .match, .event, .item, .row, section, div') || a.parentElement;
-                const metaText = [
-                    a.getAttribute('title') || '',
-                    a.getAttribute('aria-label') || '',
-                    a.getAttribute('data-lang') || '',
-                    a.getAttribute('data-country') || '',
-                    container ? (container.innerText || container.textContent || '').slice(0, 120) : '',
-                    a.textContent || ''
-                ].join(' ');
-
-                if (sampleMatches.length < 15 && /ita|dazn|sky|rai|tv/i.test(name + ' ' + href)) {
-                    sampleMatches.push({ name: name.slice(0, 60), href: href.slice(0, 80) });
-                }
-
-                if (maxItems !== null && items.length >= maxItems) return;
-                if (seen.has(href)) return;
-                if (isSkippable(href, name, metaText)) return;
-
-                seen.add(href);
-                items.push({
-                    url: href,
-                    name,
-                    group: 'Partitecc TV - Italia',
-                });
-            });
-
-            return { items, sampleMatches };
-        }''',
-        {'maxItems': max_items, 'baseHost': HOST, 'onlyItaliaChannels': ONLY_ITALIA_CHANNELS},
-    ).then(res => {
-        print(f"  [DEBUG {label}] sample={res.get('sampleMatches')}", flush=True)
-        return res.get('items', [])
-    })
-
-
-async def get_channels(context):
-    page = await context.new_page()
-    try:
-        await page.goto(CHANNELS_URL, wait_until='domcontentloaded', timeout=30000)
-        items = await _collect_items_from_page(page, '/channels', MAX_ITEMS)
-        if not items:
-            await page.goto(f'{BASE}/', wait_until='domcontentloaded', timeout=30000)
-            items = await _collect_items_from_page(page, 'home-fallback', MAX_ITEMS)
-        return items
-    finally:
-        await page.close()
-
-
-def is_valid_stream_url(u):
-    if not u or '.m3u8' not in u:
-        return False
-    if 'token=' in u:
-        m = re.search(r'token=([^&]*)', u)
-        if not m or not m.group(1) or not m.group(1).strip():
-            return False
-    return True
-
-
-async def _try_click_play_in_scope(scope):
-    for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
-        try:
-            loc = scope.locator(sel).first
-            if await loc.count() > 0:
-                await loc.click(timeout=1000)
-                return True
-        except Exception:
-            continue
-    return False
-
-
-async def extract_one(context, ch, results, seen_streams, lock, progress):
-    name = ch['name']
-    url = ch['url']
-    group = 'Partitecc TV - Italia'
-
-    page = await context.new_page()
-
-    captured = []
-    response_ok = []
-    seen_urls_debug = []
+def run_single_cycle(
+    page: Page,
+    target_url: str,
+    cycle_num: int,
+    nav_timeout_ms: int,
+    wait_after_load_ms: int,
+    max_events_stored: int,
+) -> Dict[str, Any]:
+    """Esegue un singolo ciclo completo di navigazione e raccolta diagnostica."""
+    start_ts = time.monotonic()
+    network_events: List[Dict[str, Any]] = []
+    console_events: List[Dict[str, Any]] = []
+    page_errors: List[str] = []
+    failed_requests: List[Dict[str, Any]] = []
 
     def on_request(req):
-        try:
-            u = req.url
-            if is_valid_stream_url(u) and u not in captured:
-                captured.append(u)
-            if len(seen_urls_debug) < 6 and any(k in u.lower() for k in ['m3u8', 'embed', 'player', 'stream', 'ark']):
-                if u not in seen_urls_debug:
-                    seen_urls_debug.append(u)
-        except Exception:
-            pass
+        if len(network_events) < max_events_stored:
+            network_events.append({
+                "ts_utc": utc_now_iso(),
+                "type": "request",
+                "method": req.method,
+                "url": req.url,
+                "resource_type": req.resource_type,
+            })
 
-    def on_response(resp):
-        try:
-            u = resp.url
-            if is_valid_stream_url(u) and resp.status == 200 and u not in response_ok:
-                response_ok.append(u)
-        except Exception:
-            pass
+    def on_response(res):
+        if len(network_events) < max_events_stored:
+            headers = res.headers
+            network_events.append({
+                "ts_utc": utc_now_iso(),
+                "type": "response",
+                "status": res.status,
+                "status_text": res.status_text,
+                "url": res.url,
+                "content_type": headers.get("content-type"),
+                "cache_control": headers.get("cache-control"),
+            })
 
-    page.on('request', on_request)
-    page.on('response', on_response)
+    def on_request_failed(req):
+        failure = req.failure
+        failed_requests.append({
+            "ts_utc": utc_now_iso(),
+            "method": req.method,
+            "url": req.url,
+            "resource_type": req.resource_type,
+            "error_text": failure.error_text if failure else None,
+        })
+
+    def on_console(msg):
+        console_events.append({
+            "ts_utc": utc_now_iso(),
+            "type": msg.type,
+            "text": msg.text[:500],
+            "location": msg.location,
+        })
+
+    def on_page_error(err):
+        page_errors.append(str(err))
+
+    page.on("request", on_request)
+    page.on("response", on_response)
+    page.on("requestfailed", on_request_failed)
+    page.on("console", on_console)
+    page.on("pageerror", on_page_error)
 
     try:
-        await page.goto(url, wait_until='domcontentloaded', timeout=PAGE_TIMEOUT)
+        response = page.goto(target_url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+        if wait_after_load_ms > 0:
+            page.wait_for_timeout(wait_after_load_ms)
 
-        try:
-            await page.wait_for_selector('iframe[src*="/__p/embed/player"], iframe[allowfullscreen]', timeout=4000)
-        except Exception:
-            pass
+        dom_data = collect_dom_diagnostics(page)
+        elapsed_ms = int((time.monotonic() - start_ts) * 1000)
 
-        clicked = await _try_click_play_in_scope(page)
-        if not clicked:
-            for frame in page.frames:
-                if frame == page.main_frame:
-                    continue
-                if await _try_click_play_in_scope(frame):
-                    break
+        return {
+            "cycle": cycle_num,
+            "timestamp_utc": utc_now_iso(),
+            "duration_ms": elapsed_ms,
+            "status": "ok",
+            "initial_http_status": response.status if response else None,
+            "dom": dom_data,
+            "network_summary": summarize_network(network_events),
+            "counts": {
+                "network_events": len(network_events),
+                "failed_requests": len(failed_requests),
+                "console_events": len(console_events),
+                "page_errors": len(page_errors),
+            },
+            "failed_requests": failed_requests[:100],
+            "console_events": console_events[:100],
+            "page_errors": page_errors[:50],
+            "network_events": network_events,
+        }
 
-        waited_ms = 0
-        while waited_ms < WAIT_SEC * 1000:
-            if response_ok:
-                break
-            if captured:
-                await page.wait_for_timeout(400)
-                break
-            await page.wait_for_timeout(250)
-            waited_ms += 250
-
-        chosen = response_ok[0] if response_ok else (captured[0] if captured else None)
-
-        if chosen:
-            fixed = fix_url_region(chosen)
-            async with lock:
-                if fixed not in seen_streams:
-                    seen_streams.add(fixed)
-                    results.append((name, fixed, group))
-                    progress['ok'] += 1
-                    status_tag = 'OK '
-                else:
-                    progress['dup'] += 1
-                    status_tag = 'DUP'
-                n = progress['ok'] + progress['ko'] + progress['dup']
-            print(f"  {status_tag} [{n:03d}/{progress['total']}] ({group}) {name}", flush=True)
-        else:
-            frames_src = [f.url for f in page.frames if f != page.main_frame]
-            async with lock:
-                progress['ko'] += 1
-                n = progress['ok'] + progress['ko'] + progress['dup']
-            print(f"  XX  [{n:03d}/{progress['total']}] {name} | frames={frames_src} | net={seen_urls_debug}", flush=True)
-
-    except Exception as e:
-        async with lock:
-            progress['ko'] += 1
-            n = progress['ok'] + progress['ko'] + progress['dup']
-        print(f"  !!  [{n:03d}/{progress['total']}] {name} ({type(e).__name__})", flush=True)
     finally:
-        try:
-            await page.close()
-        except Exception:
-            pass
+        page.remove_listener("request", on_request)
+        page.remove_listener("response", on_response)
+        page.remove_listener("requestfailed", on_request_failed)
+        page.remove_listener("console", on_console)
+        page.remove_listener("pageerror", on_page_error)
 
 
-async def extract_with_timeout(context, ch, results, seen_streams, lock, progress):
-    try:
-        await asyncio.wait_for(
-            extract_one(context, ch, results, seen_streams, lock, progress),
-            timeout=HARD_TIMEOUT
-        )
-    except asyncio.TimeoutError:
-        async with lock:
-            progress['ko'] += 1
-            n = progress['ok'] + progress['ko'] + progress['dup']
-        print(f"  T!  [{n:03d}/{progress['total']}] {ch['name']} (timeout)", flush=True)
+def write_summary(summary_path: Path, metadata: Dict[str, Any], history: List[Dict[str, Any]]) -> None:
+    """Aggiorna un file JSON riassuntivo con l'andamento di tutti i cicli."""
+    ok_cycles = sum(1 for h in history if h.get("status") == "ok")
+    fail_cycles = sum(1 for h in history if h.get("status") != "ok")
+
+    payload = {
+        "metadata": metadata,
+        "totals": {
+            "cycles_executed": len(history),
+            "cycles_ok": ok_cycles,
+            "cycles_failed": fail_cycles,
+            "updated_utc": utc_now_iso(),
+        },
+        "cycles": history,
+    }
+    summary_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-async def run_scraper(resolved_ips):
-    results = []
-    seen_streams = set()
-    lock = asyncio.Lock()
-    progress = {'ok': 0, 'ko': 0, 'dup': 0, 'total': 0}
-
-    async with async_playwright() as p:
-        primary_ip = resolved_ips[0]
-        launch_args = [
-            '--disable-ipv6',
-            '--disable-features=UseDnsHttpsSvcb',
-            f'--host-resolver-rules=MAP {HOST} {primary_ip}',
-        ]
-
-        browser = await p.chromium.launch(headless=HEADLESS, args=launch_args)
-        context = await browser.new_context(
-            user_agent=UA,
-            viewport={'width': 1280, 'height': 720},
-            ignore_https_errors=True,
-        )
-
-        ok = await do_login(context)
-        print(f"{'Login OK' if ok else 'Login DUBBIO'}", flush=True)
-
-        items = await get_channels(context)
-        print(f"Canali selezionati (Partitecc TV - Italia): {len(items)}", flush=True)
-
-        progress['total'] = len(items)
-
-        if not items:
-            print("Nessun canale da elaborare.", flush=True)
-            await browser.close()
-            return []
-
-        sem = asyncio.Semaphore(PARALLEL)
-
-        async def worker(ch):
-            async with sem:
-                await extract_with_timeout(context, ch, results, seen_streams, lock, progress)
-                if DELAY_SEC > 0:
-                    await asyncio.sleep(DELAY_SEC)
-
-        await asyncio.gather(*[worker(ch) for ch in items])
-        await browser.close()
-
-    print(
-        f"\nRiepilogo -> unici salvati (OK): {progress['ok']} | "
-        f"duplicati scartati (DUP): {progress['dup']} | "
-        f"falliti/timeout (KO): {progress['ko']}",
-        flush=True,
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Runner di monitoraggio Playwright con cicli temporizzati e report JSON."
     )
-    return results
+    parser.add_argument(
+        "--url",
+        default=os.getenv("TARGET_URL", "https://example.com"),
+        help="URL di destinazione da analizzare (default: https://example.com).",
+    )
+    parser.add_argument(
+        "--duration",
+        type=int,
+        default=int(os.getenv("DURATION_SECONDS", "14400")),
+        help="Durata totale in secondi (default: 14400 = 4 ore).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=int(os.getenv("SLEEP_SECONDS", "60")),
+        help="Pausa in secondi tra un ciclo e il successivo (default: 60).",
+    )
+    parser.add_argument(
+        "--nav-timeout",
+        type=int,
+        default=30000,
+        help="Timeout navigazione in millisecondi (default: 30000).",
+    )
+    parser.add_argument(
+        "--wait-after-load",
+        type=int,
+        default=2000,
+        help="Attesa aggiuntiva dopo il caricamento iniziale in ms (default: 2000).",
+    )
+    parser.add_argument(
+        "--max-events",
+        type=int,
+        default=1000,
+        help="Numero massimo di eventi di rete salvati per singolo ciclo (default: 1000).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path(os.getenv("OUT_DIR", "output_monitor")),
+        help="Directory di output per report e log (default: output_monitor).",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        default=True,
+        help="Avvia il browser in modalità headless (default: True).",
+    )
+    parser.add_argument(
+        "--no-headless",
+        dest="headless",
+        action="store_false",
+        help="Mostra la finestra del browser (utile in debug locale).",
+    )
+    return parser.parse_args()
 
 
-# ═══════════════════════════════════════════════════════════════
-#  SALVATAGGIO M3U
-# ═══════════════════════════════════════════════════════════════
-def save_m3u(results, path):
-    sorted_results = sorted(results, key=lambda x: (x[2].lower(), x[0].lower()))
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write('#EXTM3U\n')
-        for name, url, group in sorted_results:
-            f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
-            f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
-            f.write(f'{url}\n')
+def main() -> int:
+    args = parse_args()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    run_dir = args.out_dir / f"run_{run_id}"
+    cycles_dir = run_dir / "cycles"
+    cycles_dir.mkdir(parents=True, exist_ok=True)
 
+    setup_logging(run_dir / "runner.log")
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
 
-def file_hash(path):
-    if not os.path.exists(path):
-        return None
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(8192), b''):
-            h.update(chunk)
-    return h.hexdigest()
+    start_epoch = time.time()
+    end_epoch = start_epoch + max(0, args.duration)
+    summary_path = run_dir / "summary.json"
 
+    metadata = {
+        "run_id": run_id,
+        "target_url": args.url,
+        "started_utc": utc_now_iso(),
+        "duration_seconds": args.duration,
+        "interval_seconds": args.interval,
+        "headless": args.headless,
+    }
 
-# ═══════════════════════════════════════════════════════════════
-#  GOOGLE DRIVE
-# ═══════════════════════════════════════════════════════════════
-def get_drive_service():
-    creds = None
-    if os.path.exists(TOKEN_FILE):
-        creds = Credentials.from_authorized_user_file(TOKEN_FILE)
-    if not creds:
-        raise RuntimeError(f"File credenziali Google Drive non trovato o non valido: {TOKEN_FILE}")
-    if not creds.valid:
-        if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            with open(TOKEN_FILE, 'w', encoding='utf-8') as f:
-                f.write(creds.to_json())
-        else:
-            raise RuntimeError("Credenziali Google Drive scadute e senza refresh_token.")
-    return build('drive', 'v3', credentials=creds)
+    logging.info("Avvio run=%s | target=%s | durata=%ss | intervallo=%ss", run_id, args.url, args.duration, args.interval)
+    history: List[Dict[str, Any]] = []
+    cycle = 0
 
-
-def upload_to_drive(service, file_id, local_path):
-    media = MediaFileUpload(local_path, mimetype='audio/x-mpegurl', resumable=False)
-    service.files().update(fileId=file_id, media_body=media).execute()
-
-
-# ═══════════════════════════════════════════════════════════════
-#  MAIN (SOLO CANALI ITALIA - SOVRASCRITTURA FORZATA)
-# ═══════════════════════════════════════════════════════════════
-async def main():
-    print("=" * 50, flush=True)
-    print(f" Partite.cc scraper - ITALIA CHANNELS ONLY - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
-    print("=" * 50, flush=True)
-
-    resolved_ips = resolve_ipv4(HOST)
-    print(f"IP risolti: {resolved_ips}", flush=True)
-
-    if not resolved_ips:
-        print("Nessun IP IPv4 valido trovato.", flush=True)
-        return
-
-    results = await run_scraper(resolved_ips)
-
-    if not results:
-        print("Nessun risultato. Stop.", flush=True)
-        return
-
-    save_m3u(results, OUTPUT_FILE)
-    local_hash = file_hash(OUTPUT_FILE)
-    print(f"File salvato (sovrascritto): {OUTPUT_FILE} ({len(results)} elementi)", flush=True)
-    print(f"Hash locale:  {local_hash[:16]}...", flush=True)
-
-    print("\nCarico il file su Drive (sovrascrittura forzata)...", flush=True)
-    service = get_drive_service()
-    upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
-    print("Upload completato!", flush=True)
-
-
-if __name__ == '__main__':
     try:
-        asyncio.run(main())
-    except Exception:
-        print("\nERRORE FATALE:\n", flush=True)
-        print(traceback.format_exc(), flush=True)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=args.headless)
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 720},
+                ignore_https_errors=False,
+            )
+            page = context.new_page()
+
+            try:
+                while not STOP_REQUESTED and time.time() < end_epoch:
+                    cycle += 1
+                    logging.info("Ciclo %d avviato", cycle)
+
+                    try:
+                        report = run_single_cycle(
+                            page=page,
+                            target_url=args.url,
+                            cycle_num=cycle,
+                            nav_timeout_ms=args.nav_timeout,
+                            wait_after_load_ms=args.wait_after_load,
+                            max_events_stored=args.max_events,
+                        )
+                        cycle_file = cycles_dir / f"cycle_{cycle:04d}.json"
+                        cycle_file.write_text(
+                            json.dumps(report, indent=2, ensure_ascii=False),
+                            encoding="utf-8",
+                        )
+                        history.append({
+                            "cycle": cycle,
+                            "timestamp_utc": report["timestamp_utc"],
+                            "duration_ms": report["duration_ms"],
+                            "status": "ok",
+                            "http_status": report["initial_http_status"],
+                            "network_events": report["counts"]["network_events"],
+                            "failed_requests": report["counts"]["failed_requests"],
+                            "page_errors": report["counts"]["page_errors"],
+                            "file": str(cycle_file.relative_to(run_dir)),
+                        })
+                        logging.info(
+                            "Ciclo %d completato in %dms (HTTP %s, eventi=%d, errori_rete=%d)",
+                            cycle,
+                            report["duration_ms"],
+                            report["initial_http_status"],
+                            report["counts"]["network_events"],
+                            report["counts"]["failed_requests"],
+                        )
+
+                    except (PlaywrightError, TimeoutError, Exception) as exc:
+                        logging.warning("Ciclo %d fallito (%s: %s), continuo...", cycle, type(exc).__name__, exc)
+                        history.append({
+                            "cycle": cycle,
+                            "timestamp_utc": utc_now_iso(),
+                            "status": "error",
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc)[:500],
+                        })
+
+                    write_summary(summary_path, metadata, history)
+
+                    if STOP_REQUESTED:
+                        break
+
+                    remaining = end_epoch - time.time()
+                    if remaining <= 0:
+                        break
+
+                    sleep_for = min(args.interval, remaining)
+                    slept = 0.0
+                    while not STOP_REQUESTED and slept < sleep_for:
+                        step = min(1.0, sleep_for - slept)
+                        time.sleep(step)
+                        slept += step
+
+            finally:
+                logging.info("Chiusura contesto e browser Playwright...")
+                try:
+                    context.close()
+                    browser.close()
+                except Exception as close_exc:
+                    logging.debug("Errore durante la chiusura del browser: %s", close_exc)
+
+    finally:
+        write_summary(summary_path, metadata, history)
+        logging.info("Run terminata. Riepilogo salvato in %s", summary_path)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
