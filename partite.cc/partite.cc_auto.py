@@ -22,11 +22,12 @@ DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
 LIVE_URLS = [
+    'https://www.partite.cc/live-sports',
     'https://www.partite.cc/campionato-calcio-diretta/italy/serie-a',
 ]
 
-MAX_LIVE_MATCHES = None      # None = tutti i LIVE di oggi (esclusa Serie B); imposta 3 per max 3
-ONLY_TODAY = True            # Filtra gli eventi con data di oggi
+MAX_LIVE_MATCHES = None      # None = tutti i LIVE di oggi (esclusa Serie B)
+ONLY_TODAY = True
 
 PARALLEL = 1
 WAIT_SEC = 20
@@ -46,9 +47,6 @@ BASE = f'https://{HOST}'
 # ═══════════════════════════════════════════════════════════════
 
 
-# ═══════════════════════════════════════════════════════════════
-#  RISOLUZIONE IPv4
-# ═══════════════════════════════════════════════════════════════
 DNS_BLACKLIST = {
     '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
     '9.9.9.9', '208.67.222.222', '208.67.220.220',
@@ -124,18 +122,23 @@ def normalize_key(s):
     return re.sub(r'\s+', ' ', (s or '').strip().lower())
 
 
-def is_web_page_url(u):
+def is_valid_stream_url(u):
     if not u:
-        return True
-    low = u.lower()
-    if low.startswith(('http://', 'https://')) and ('m3u8' not in low and 'mpd' not in low):
-        return True
-    return False
+        return False
+    low = u.lower().strip()
+    if not low.startswith(('http://', 'https://')):
+        return False
+    if '.m3u8' not in low and '.mpd' not in low and 'm3u8' not in low and 'mpd' not in low:
+        return False
+    if 'token=' in low:
+        m = re.search(r'token=([^&]*)', u, re.I)
+        if not m or not m.group(1).strip():
+            return False
+    if 'exp=0' in low:
+        return False
+    return True
 
 
-# ═══════════════════════════════════════════════════════════════
-#  LOGIN
-# ═══════════════════════════════════════════════════════════════
 async def do_login(context):
     page = await context.new_page()
     try:
@@ -175,9 +178,6 @@ async def do_login(context):
         await page.close()
 
 
-# ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE EVENTI LIVE DI OGGI (SOLO LIVE, ESCLUSA SERIE B)
-# ═══════════════════════════════════════════════════════════════
 async def get_live_channels_from_url(context, target_url):
     today_str = datetime.now().strftime('%d.%m.%Y')
     page = await context.new_page()
@@ -275,7 +275,6 @@ async def get_live_channels_from_url(context, target_url):
                     });
                 };
 
-                // 1) Pagine campionato / lega (es. /campionato-calcio-diretta/italy/serie-a)
                 const shRows = document.querySelectorAll('a.sh-row[href]');
                 if (shRows.length > 0) {
                     shRows.forEach(row => {
@@ -292,7 +291,6 @@ async def get_live_channels_from_url(context, target_url):
                     return out;
                 }
 
-                // 2) Fallback per pagine con sezioni section.gl-cmp
                 document.querySelectorAll('section.gl-cmp').forEach(sec => {
                     const league = sec.getAttribute('data-gl-league') || defaultLeague;
                     if (/serie\\s*b/i.test(league)) return;
@@ -355,27 +353,6 @@ async def get_live_channels(context, urls):
     return merged
 
 
-# ═══════════════════════════════════════════════════════════════
-#  VALIDAZIONE STREAM
-# ═══════════════════════════════════════════════════════════════
-def is_valid_stream_url(u):
-    if not u or is_web_page_url(u):
-        return False
-    low = u.lower()
-    if 'm3u8' not in low and 'mpd' not in low:
-        return False
-    if 'token=' in low:
-        m = re.search(r'token=([^&]*)', u, re.I)
-        if not m or not m.group(1).strip():
-            return False
-    if 'exp=0' in low:
-        return False
-    return True
-
-
-# ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE STREAM DEDICATA PER SINGOLO MATCH
-# ═══════════════════════════════════════════════════════════════
 async def trigger_player_in_page(page):
     targets = [page] + [fr for fr in page.frames if fr != page.main_frame]
     for tgt in targets:
@@ -537,9 +514,6 @@ async def run_scraper(resolved_ips):
     return results
 
 
-# ═══════════════════════════════════════════════════════════════
-#  SALVATAGGIO M3U (SOLO STREAM VALIDI, NO LINK WEB, UNA VOLTA)
-# ═══════════════════════════════════════════════════════════════
 def save_m3u(results, path):
     seen_names = set()
     unique = []
@@ -572,9 +546,6 @@ def file_hash(path):
     return h.hexdigest()
 
 
-# ═══════════════════════════════════════════════════════════════
-#  GOOGLE DRIVE
-# ═══════════════════════════════════════════════════════════════
 def get_drive_service():
     creds = None
     if os.path.exists(TOKEN_FILE):
@@ -592,9 +563,6 @@ def upload_to_drive(service, file_id, local_path):
     service.files().update(fileId=file_id, media_body=media).execute()
 
 
-# ═══════════════════════════════════════════════════════════════
-#  MAIN
-# ═══════════════════════════════════════════════════════════════
 async def main():
     print("=" * 50, flush=True)
     print(f" Partite.cc LIVE scraper - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
