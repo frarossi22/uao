@@ -22,11 +22,11 @@ DRIVE_FILE_ID = '1H1dE3rnPqyVAVxgpm9qJ7mESqGXkYriC'
 TOKEN_FILE = 'token.json'
 
 LIVE_URL = 'https://www.partite.cc/live-sports?sport=Football'
-MAX_LIVE_MATCHES = None      # None = prende tutte quelle del giorno (una volta ciascuna)
+MAX_LIVE_MATCHES = None      # None = prende tutti quelli trovati (una volta ciascuno)
 
 PARALLEL = 6
-WAIT_SEC = 18
-HARD_TIMEOUT = 30
+WAIT_SEC = 22
+HARD_TIMEOUT = 35
 DELAY_SEC = 0.2
 PAGE_TIMEOUT = 25000
 HEADLESS = True
@@ -163,7 +163,7 @@ async def do_login(context):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE MATCH E CANALI DI OGGI (UNA VOLTA CIASCUNO)
+#  ESTRAZIONE MATCH E CANALI LIVE DI OGGI (UNA VOLTA CIASCUNO)
 # ═══════════════════════════════════════════════════════════════
 async def get_live_channels(context):
     page = await context.new_page()
@@ -240,7 +240,7 @@ async def get_live_channels(context):
                     });
                 };
 
-                // 1. Prima tutti gli eventi di oggi dentro section.gl-cmp (priorità ai gl-live, poi agli altri di oggi)
+                // 1. Prima tutti gli eventi live / di oggi nelle sezioni
                 const secEntries = [];
                 document.querySelectorAll('section.gl-cmp').forEach(sec => {
                     const secText = sec.textContent || '';
@@ -261,7 +261,10 @@ async def get_live_channels(context):
                         } else {
                             name = fullText.replace(/\\bLIVE\\b/gi, '').trim();
                         }
-                        const isLive = a.classList.contains('gl-live') || a.classList.contains('live') || /\\bLIVE\\b/i.test(fullText);
+                        const isLive = a.classList.contains('gl-live') ||
+                                       a.classList.contains('live') ||
+                                       Boolean(a.querySelector('.gl-live, .live, [class*="live"]')) ||
+                                       /\\bLIVE\\b/i.test(fullText);
                         secEntries.push({ href: a.href, name, grp, league, sport, isLive });
                     });
                 });
@@ -269,13 +272,16 @@ async def get_live_channels(context):
                 secEntries.filter(x => x.isLive).forEach(x => addItem(x.href, x.name, x.grp, x.league, x.sport));
                 secEntries.filter(x => !x.isLive).forEach(x => addItem(x.href, x.name, x.grp, x.league, x.sport));
 
-                // 2. Altri link LIVE o player embed di oggi
+                // 2. Eventuali altri link LIVE o canali embed di oggi
                 document.querySelectorAll('a[href]').forEach(a => {
                     if (maxMatches !== null && out.length >= maxMatches) return;
                     const txt = (a.textContent || '').replace(/\\s+/g, ' ').trim();
                     const href = a.getAttribute('href') || '';
-                    const isLiveBadge = /\\bLIVE\\b/i.test(txt) || a.classList.contains('gl-live') || a.classList.contains('live');
-                    const isEmbed = href.includes('/__p/embed/player');
+                    const isLiveBadge = /\\bLIVE\\b/i.test(txt) ||
+                                        a.classList.contains('gl-live') ||
+                                        a.classList.contains('live') ||
+                                        Boolean(a.querySelector('.gl-live, .live, [class*="live"]'));
+                    const isEmbed = href.includes('/__p/embed/player') || href.includes('/embed/') || href.includes('/live');
                     if ((isLiveBadge || isEmbed) && !isOtherDay(a, txt)) {
                         const clean = txt.replace(/\\bLIVE\\b/gi, '').trim() || href;
                         addItem(href, clean, 'Partitecc LIVE', '', 'Football');
@@ -319,7 +325,7 @@ def is_valid_stream_url(u):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  ESTRAZIONE STREAM
+#  ESTRAZIONE STREAM (ANCHE DENTRO IFRAME / CLICK)
 # ═══════════════════════════════════════════════════════════════
 async def extract_one(context, ch, results, lock, progress):
     name = ch['name']
@@ -360,6 +366,22 @@ async def extract_one(context, ch, results, lock, progress):
                     break
             except Exception:
                 continue
+
+        # Prova anche a cliccare eventuali tab/canali stream o play dentro iframe
+        try:
+            for fr in page.frames:
+                if fr == page.main_frame:
+                    continue
+                for sel in ['button.vjs-big-play-button', 'button[class*="play"]', '.jw-icon-display', 'video']:
+                    try:
+                        loc = fr.locator(sel).first
+                        if await loc.count() > 0:
+                            await loc.click(timeout=800)
+                            break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
 
         waited_ms = 0
         while waited_ms < WAIT_SEC * 1000:
