@@ -26,7 +26,7 @@ LIVE_URLS = [
     'https://www.partite.cc/campionato-calcio-diretta/italy/serie-a',
 ]
 
-MAX_LIVE_MATCHES = None      # None = tutti i LIVE di oggi (esclusa Serie B)
+MAX_LIVE_MATCHES = None
 ONLY_TODAY = True
 
 PARALLEL = 1
@@ -44,6 +44,14 @@ UA = (
 
 HOST = 'www.partite.cc'
 BASE = f'https://{HOST}'
+
+# ─── MODALITÀ TEST: LINK FISSO ─────────────────────────────────
+# Se FIXED_STREAM_URL è valorizzato, lo script IGNORA login/scraping
+# ed emette direttamente un M3U con questo solo canale.
+FIXED_STREAM_URL = 'https://p5.streamhostingcdn.top/stream/24/index.m3u8?token=&exp=0'
+FIXED_CHANNEL_NAME = 'Test Canale'
+FIXED_CHANNEL_GROUP = 'Partitecc LIVE - Test'
+# ───────────────────────────────────────────────────────────────
 # ═══════════════════════════════════════════════════════════════
 
 
@@ -536,6 +544,17 @@ def save_m3u(results, path):
     print(f"File salvato: {path} ({len(unique)} unici su {len(results)} estratti)", flush=True)
 
 
+def save_m3u_fixed(path, name, url, group):
+    """Scrive un M3U con un solo canale a link fisso (bypass validazione)."""
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('#EXTM3U\n')
+        f.write(f'#EXTINF:-1 group-title="{group}", {name}\n')
+        f.write(f'#EXTVLCOPT:http-user-agent={UA}\n')
+        f.write(f'{url}\n')
+    print(f"File salvato (LINK FISSO): {path} -> {name}", flush=True)
+    print(f"  URL: {url}", flush=True)
+
+
 def file_hash(path):
     if not os.path.exists(path):
         return None
@@ -567,6 +586,19 @@ async def main():
     print("=" * 50, flush=True)
     print(f" Partite.cc LIVE scraper - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 50, flush=True)
+
+    # ─── MODALITÀ TEST: LINK FISSO ─────────────────────────────
+    if FIXED_STREAM_URL:
+        print("MODALITA' TEST: link fisso, salto login/scraping.", flush=True)
+        save_m3u_fixed(OUTPUT_FILE, FIXED_CHANNEL_NAME, FIXED_STREAM_URL, FIXED_CHANNEL_GROUP)
+        local_hash = file_hash(OUTPUT_FILE)
+        print(f"Hash locale: {local_hash[:16]}...", flush=True)
+        print("\nSovrascrivo il file su Drive...", flush=True)
+        service = get_drive_service()
+        upload_to_drive(service, DRIVE_FILE_ID, OUTPUT_FILE)
+        print("Upload completato!", flush=True)
+        return
+    # ───────────────────────────────────────────────────────────
 
     resolved_ips = resolve_ipv4(HOST)
     print(f"IP risolti: {resolved_ips}", flush=True)
